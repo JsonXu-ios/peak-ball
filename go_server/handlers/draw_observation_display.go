@@ -299,19 +299,17 @@ func drawObservationReadFrontend(db *gorm.DB, schema drawObservationSchema, targ
 		pankouByID[row.MatchId] = row
 	}
 	for _, id := range ids {
-		value := buildDrawObservationFrontend(main[id], historyByID[id], oddsByID[id], pankouByID[id])
-		// Reuse the already loaded batch and the shared market calculation. No
-		// per-match query or external Python/model process is necessary.
-		// Both scoped columns consume this same loaded batch. The separate
-		// non-sporttery signal does not add a query or borrow a lottery identity.
-		input := drawFeatureStudyBuildRowWithEnrichment(main[id], historyByID[id], oddsByID[id], pankouByID[id], value)
-		value.modelInput = &input
-		// The full response is needed only while projecting the frozen inputs.
-		// Avoid retaining a second copy of the analysis payload in the cache.
-		value.studyResponse = nil
-		result[id] = value
+		result[id] = drawObservationModelFrontend(main[id], historyByID[id], oddsByID[id], pankouByID[id])
 	}
 	return result, nil
+}
+
+func drawObservationModelFrontend(m models.Money, h models.HistoryMoney, o models.OddsMoney, p models.PankouMoney) drawObservationFrontendEnrichment {
+	value := buildDrawObservationFrontend(m, h, o, p)
+	input := drawFeatureStudyBuildRowWithEnrichment(m, h, o, p, value)
+	value.modelInput = &input
+	value.studyResponse = nil
+	return value
 }
 
 func drawObservationCompanyNameKey(name string) string {

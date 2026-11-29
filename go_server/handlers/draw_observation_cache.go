@@ -247,51 +247,58 @@ func (cache *drawObservationCache) read(q drawObservationQuery) (drawObservation
 		summary = core.sportterySummary
 	}
 	response := buildDrawObservations(drawObservationData{Targets: day.targets, coverage: day.coverage, summary: &summary, window: core.window}, q)
-	ids := make([]string, 0, len(response.Items))
-	for _, item := range response.Items {
-		ids = append(ids, item.MatchID)
-	}
-	frontend, err := core.frontend(ids, day.targets, cache.loaders)
-	if err != nil {
+	if err := core.enrich(response.Items, day.targets, cache.loaders); err != nil {
 		return drawObservationResponse{}, err
-	}
-	quotes, err := core.quotes(ids, cache.loaders)
-	if err != nil {
-		return drawObservationResponse{}, err
-	}
-	for i := range response.Items {
-		var modelInput *drawFeatureStudyRow
-		var totalsInputs *drawTotalsInputs
-		quote := quotes[response.Items[i].MatchID]
-		response.Items[i].AsianHandicap, response.Items[i].GoalsLine, response.Items[i].EuroOdds = quote.asian, quote.total, quote.euro
-		if value, exists := frontend[response.Items[i].MatchID]; exists {
-			response.Items[i].FrontendAnalysis = value.analysis
-			response.Items[i].CompanyQuotes = value.companies
-			modelInput = value.modelInput
-			totalsInputs = value.totalsInputs
-			if modelInput != nil {
-				response.Items[i].ScoreInputs = modelInput.ScoreInputs
-			}
-		}
-		item := response.Items[i]
-		response.Items[i].TotalsPrediction = drawObservationTotalsSignal(item, totalsInputs)
-		response.Items[i].NonSportterySignal = drawObservationNonSportterySignal(item, modelInput)
-		if cache.loaders.research {
-			response.Items[i].FrozenDrawSignal, response.Items[i].ResearchDecision = ResolveDrawResearchSignal(context.Background(), item, modelInput, func() *drawObservationFrozenSignal { return drawObservationModelSignal(item, modelInput) })
-		} else {
-			response.Items[i].FrozenDrawSignal = drawObservationModelSignal(item, modelInput)
-		}
-		response.Items[i].FrozenDrawSignal = drawObservationApplySelectionEligibility(item, response.Items[i].FrozenDrawSignal)
-		decision := drawObservationSecondaryDecision(response.Items[i])
-		response.Items[i].SecondaryDecision = &decision
-		recommendation := drawObservationScoreRecommendation(response.Items[i])
-		response.Items[i].ScoreRecommendation = &recommendation
 	}
 	response.ResearchTakeover = buildDrawResearchTakeover(response.Items)
 	if cache.loaders.research && response.ResearchTakeover == nil {
 		response.ResearchTakeover = emptyDrawResearchTakeover()
 	}
 	return response, nil
+}
+
+func (core *drawObservationCore) enrich(items []drawObservationItem, targets []drawObservationTarget, loaders drawObservationLoaders) error {
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.MatchID)
+	}
+	frontend, err := core.frontend(ids, targets, loaders)
+	if err != nil {
+		return err
+	}
+	quotes, err := core.quotes(ids, loaders)
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		var modelInput *drawFeatureStudyRow
+		var totalsInputs *drawTotalsInputs
+		quote := quotes[items[i].MatchID]
+		items[i].AsianHandicap, items[i].GoalsLine, items[i].EuroOdds = quote.asian, quote.total, quote.euro
+		if value, exists := frontend[items[i].MatchID]; exists {
+			items[i].FrontendAnalysis = value.analysis
+			items[i].CompanyQuotes = value.companies
+			modelInput = value.modelInput
+			totalsInputs = value.totalsInputs
+			if modelInput != nil {
+				items[i].ScoreInputs = modelInput.ScoreInputs
+			}
+		}
+		item := items[i]
+		items[i].TotalsPrediction = drawObservationTotalsSignal(item, totalsInputs)
+		items[i].NonSportterySignal = drawObservationNonSportterySignal(item, modelInput)
+		if loaders.research {
+			items[i].FrozenDrawSignal, items[i].ResearchDecision = ResolveDrawResearchSignal(context.Background(), item, modelInput, func() *drawObservationFrozenSignal { return drawObservationModelSignal(item, modelInput) })
+		} else {
+			items[i].FrozenDrawSignal = drawObservationModelSignal(item, modelInput)
+		}
+		items[i].FrozenDrawSignal = drawObservationApplySelectionEligibility(item, items[i].FrozenDrawSignal)
+		decision := drawObservationSecondaryDecision(items[i])
+		items[i].SecondaryDecision = &decision
+		recommendation := drawObservationScoreRecommendation(items[i])
+		items[i].ScoreRecommendation = &recommendation
+	}
+	return nil
 }
 
 func drawObservationEmptyQuotes() drawObservationQuotesBundle {

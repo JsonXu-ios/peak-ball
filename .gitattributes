@@ -1,0 +1,2 @@
+# Model provenance uses the SHA-256 of the original file bytes.
+/data/draw-model/current.json -text

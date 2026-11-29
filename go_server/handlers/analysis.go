@@ -126,21 +126,23 @@ type goddessDimensionLine struct {
 }
 
 type analysisMatchResponse struct {
-	MatchID      string    `json:"matchId"`
-	Date         time.Time `json:"date"`
-	League       string    `json:"league"`
-	Home         string    `json:"home"`
-	Guest        string    `json:"guest"`
-	MatchTime    time.Time `json:"matchTime"`
-	DisplayState string    `json:"displayState"`
-	Status       int       `json:"status"`
-	JingcaiID    string    `json:"jingcaiId"`
-	HomeScore    int       `json:"homeScore"`
-	GuestScore   int       `json:"guestScore"`
-	HomeLogo     string    `json:"homeLogo"`
-	GuestLogo    string    `json:"guestLogo"`
-	HomeRank     string    `json:"homeRank"`
-	GuestRank    string    `json:"guestRank"`
+	MatchID      string       `json:"matchId"`
+	Date         time.Time    `json:"date"`
+	League       string       `json:"league"`
+	Home         string       `json:"home"`
+	Guest        string       `json:"guest"`
+	MatchTime    time.Time    `json:"matchTime"`
+	DisplayState string       `json:"displayState"`
+	Status       int          `json:"status"`
+	JingcaiID    string       `json:"jingcaiId"`
+	HomeScore    int          `json:"homeScore"`
+	GuestScore   int          `json:"guestScore"`
+	HomeLogo     string       `json:"homeLogo"`
+	GuestLogo    string       `json:"guestLogo"`
+	HomeRank     string       `json:"homeRank"`
+	GuestRank    string       `json:"guestRank"`
+	HomeCup      *cupStanding `json:"homeCup,omitempty"`
+	GuestCup     *cupStanding `json:"guestCup,omitempty"`
 
 	WinProbability  float64  `json:"winProbability"`
 	DrawProbability float64  `json:"drawProbability"`
@@ -442,18 +444,28 @@ func buildAnalysisFromData(match models.Money, history models.HistoryMoney, odds
 		qiushuPankou2 = round2(maxFloat(recentTotalGoals, historyTotalGoals))
 	}
 
-	yapanHomePressure, yapanGuestPressure := pressurePair(probabilities[0], probabilities[2], yapanPankou1, yapanPankou2)
+	asianHeat := asianHeatFromMarket(avgOdd, pankou).HomeHeat
 	overPressure := clamp(50+(recentTotalGoals-qiushuPankou2)*18, 0, 100)
 	underPressure := round2(100 - overPressure)
 	qiuPrediction := qiuPrediction(overPressure, underPressure)
 
 	changguiYapan := fmt.Sprintf("%.2f:%.2f", historyGoalDiff, recentGoalDiff)
 	changguiQiushu := fmt.Sprintf("%.2f:%.2f", historyTotalGoals, recentTotalGoals)
-	yapanSignal := pressureSignal(yapanHomePressure, yapanGuestPressure, match.Home, match.Guest)
+	var homeShare, awayShare interface{}
+	yapanAI := []float64{}
+	heatLabels := []string{}
+	yapanSignal := "数据不足"
+	if asianHeat != nil {
+		home, away := *asianHeat, round2(100-*asianHeat)
+		homeShare, awayShare = home, away
+		yapanAI = []float64{home, away}
+		heatLabels = []string{formatPercent(home), formatPercent(away)}
+		yapanSignal = pressureSignal(home, away, match.Home, match.Guest)
+	}
 	qiushuSignal := fmt.Sprintf("期望 %.2f / 盘口 %.2f", recentTotalGoals, qiushuPankou2)
 
 	yapantouzhu := []interface{}{
-		round2(yapanHomePressure), round2(yapanGuestPressure), probabilityLabels[0], probabilityLabels[2],
+		homeShare, awayShare, probabilityLabels[0], probabilityLabels[2],
 		round2(historyGoalDiff), round2(recentGoalDiff), round2(probabilities[0] - probabilities[2]), round2(math.Abs(yapanPankou2 - yapanPankou1)),
 		yapanPankou1, yapanPankou2, round2(homeRecent.For), round2(guestRecent.For), yapanSignal,
 	}
@@ -525,7 +537,7 @@ func buildAnalysisFromData(match models.Money, history models.HistoryMoney, odds
 		Test7:   touzhue,
 		Test8:   averageOddLabels(avgOdd),
 		Test9:   []interface{}{bet365Asia.FirstOdds, bet365Asia.Odds, bet365Asia.FirstPankou, bet365Asia.Pankou, bet365Asia.FirstReturnRatio, bet365Asia.ReturnRatio, yapanPankou1, yapanPankou2},
-		Test10:  []string{formatPercent(yapanHomePressure), formatPercent(yapanGuestPressure)},
+		Test10:  heatLabels,
 		Test11:  []string{probabilityLabels[0], probabilityLabels[2]},
 		Test14:  yapantouzhu,
 		Test15:  []interface{}{bet365Dxq.FirstOdds, bet365Dxq.Odds, bet365Dxq.FirstPankou, bet365Dxq.Pankou, bet365Dxq.FirstReturnRatio, bet365Dxq.ReturnRatio, qiushuPankou1, qiushuPankou2},
@@ -544,7 +556,10 @@ func buildAnalysisFromData(match models.Money, history models.HistoryMoney, odds
 		predictionHit = &hit
 	}
 
+	homeCup, guestCup := cupStandings(history, match.Home, match.Guest)
 	return analysisMatchResponse{
+		HomeCup:          homeCup,
+		GuestCup:         guestCup,
 		MatchID:          match.MatchId,
 		Date:             match.Date,
 		League:           firstNonEmptyString(match.League, match.LeagueName),
@@ -591,7 +606,7 @@ func buildAnalysisFromData(match models.Money, history models.HistoryMoney, odds
 		QiushuPankou1:    qiushuPankou1,
 		QiushuPankou2:    qiushuPankou2,
 		NewQiushu:        qiushuPankou2,
-		YapanAI:          []float64{round2(yapanHomePressure), round2(yapanGuestPressure)},
+		YapanAI:          yapanAI,
 		QiushuAI:         []float64{round2(overPressure), round2(underPressure)},
 		OddsCompanyCount: maxInt(odds.CompanyCount, len(oddsRows)),
 		AsiaCount:        maxInt(pankou.AsiaCount, len(asianRows)),
@@ -914,6 +929,52 @@ func analysisDateWindow(dateStr string) (string, string, error) {
 	return normalized, normalized, nil
 }
 
+type cupStanding struct {
+	Points *int `json:"points"`
+	Played *int `json:"played"`
+}
+
+func cupStandings(history models.HistoryMoney, home, guest string) (*cupStanding, *cupStanding) {
+	type entry struct {
+		Name  string          `json:"teamName"`
+		Point json.RawMessage `json:"point"`
+		Game  json.RawMessage `json:"game"`
+	}
+	var summary struct {
+		CupRank []json.RawMessage `json:"cupRank"`
+	}
+	_ = json.Unmarshal(history.LeagueSummary, &summary)
+	if len(summary.CupRank) == 0 {
+		_ = json.Unmarshal(history.LeagueStat, &summary)
+	} // Older whole-history payloads.
+	integer := func(raw json.RawMessage) *int {
+		var n json.Number
+		if json.Unmarshal(raw, &n) != nil {
+			return nil
+		}
+		v, err := strconv.Atoi(n.String())
+		if err != nil {
+			return nil
+		}
+		return &v
+	}
+	find := func(team string) *cupStanding {
+		var found *cupStanding
+		for _, raw := range summary.CupRank {
+			var row entry
+			if json.Unmarshal(raw, &row) != nil || strings.TrimSpace(team) == "" || strings.TrimSpace(row.Name) != strings.TrimSpace(team) {
+				continue
+			}
+			if found != nil {
+				return nil
+			}
+			found = &cupStanding{Points: integer(row.Point), Played: integer(row.Game)}
+		}
+		return found
+	}
+	return find(home), find(guest)
+}
+
 func normalizeHistory(history models.HistoryMoney) analysisHistoryData {
 	data := analysisHistoryData{
 		AgainstSummary:  jsonValue[analysisHistorySummary](history.AgainstSummary),
@@ -1027,32 +1088,6 @@ func historySignal(summary analysisHistorySummary, home string, guest string) st
 		return guest + "占优"
 	}
 	return "交锋均衡"
-}
-
-func pressurePair(homeProbability float64, guestProbability float64, firstLine float64, currentLine float64) (float64, float64) {
-	total := homeProbability + guestProbability
-	strengthBase := 50.0
-	if total > 0 {
-		strengthBase = homeProbability / total * 100
-	}
-
-	balanceBase := 50.0
-	if currentLine > 0 {
-		balanceBase = 55
-	} else if currentLine < 0 {
-		balanceBase = 45
-	}
-
-	// The share-based strength (strengthBase-50) is compressed by the
-	// /(home+away) normalisation, so the old *0.45 kept 让球投注热度 pinned near
-	// 50 and it never reached the high tiers. 1.4 restores a usable spread,
-	// matching the admin statistics 亚盘热度 (statisticsAsianHeat)改良.
-	strengthAdjustment := (strengthBase - 50) * 1.4
-	handicapCost := currentLine * 8
-	movementCost := (currentLine - firstLine) / 0.25 * 1.5
-	home := clamp(balanceBase+strengthAdjustment-handicapCost-movementCost, 0, 100)
-	guest := 100 - home
-	return home, guest
 }
 
 func pressureSignal(homePressure float64, guestPressure float64, home string, guest string) string {

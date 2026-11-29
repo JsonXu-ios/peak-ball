@@ -108,6 +108,29 @@ void main() {
               },
             },
           },
+          'frontendAnalysis': {
+            'roiSimulation': {
+              'markets': [
+                {
+                  'key': 'sportterySim',
+                  'simulated': true,
+                  'bookmakerByOutcome': [
+                    {'outcome': 'away', 'retailShare': 15},
+                    {'outcome': 'home', 'retailShare': 60},
+                    {'outcome': 'draw', 'retailShare': 25},
+                  ],
+                },
+              ],
+            },
+          },
+          'companyQuotes': [
+            {
+              'key': 'sporttery',
+              'euroOdds': {
+                'latest': ['1.71', '3.85', '3.40'],
+              },
+            },
+          ],
           'rawEuroOdds': {
             'data': [1, 2, 3],
           },
@@ -117,6 +140,13 @@ void main() {
       await repo.sync();
       expect(repo.lastError, isNull);
       expect(repo.matches.length, 2);
+      expect(
+        repo.matches.firstWhere((r) => r['matchId'] == '1')['sportteryCard'],
+        {
+          'odds': [1.71, 3.85, 3.40],
+          'simulatedShares': [60, 25, 15],
+        },
+      );
       expect(source.batches, 1);
       expect(repo.completed, 2);
       expect((await repo.matchDetails('1'))!['rawEuroOdds'], {
@@ -205,6 +235,7 @@ void main() {
       final path = '${folder.path}/offline.db';
       final image = File('assets/images/logo.png').readAsBytesSync();
       final requests = <Uri>[];
+      final download = Completer<void>();
       Future<OfflineRepository> reopen({bool offline = false}) async {
         await repo.close();
         return OfflineRepository.open(
@@ -213,6 +244,7 @@ void main() {
           clientFactory: () => MockClient((request) async {
             if (request.method == 'POST') return source.handle(request);
             requests.add(request.url);
+            await download.future;
             if (offline) throw StateError('unexpected network read');
             return http.Response.bytes(image, 200);
           }),
@@ -241,6 +273,13 @@ void main() {
       };
       await repo.sync();
       expect(repo.lastError, isNull);
+      expect(repo.isSyncing, isFalse);
+      expect(repo.matches, hasLength(2));
+      download.complete();
+      await Future.wait([
+        repo.teamLogo(local),
+        repo.teamLogo('/footballimg/beta'),
+      ]);
       expect(
         requests.map((u) => u.path),
         unorderedEquals([local, '/footballimg/beta']),
@@ -253,6 +292,46 @@ void main() {
       expect(requests.length, 2);
     },
   );
+
+  test('an unchanged snapshot requires no entries or match batches', () async {
+    await repo.close();
+    var headers = <String, String>{};
+    var short = false;
+    repo = await OfflineRepository.open(
+      databasePath: inMemoryDatabasePath,
+      factory: databaseFactoryFfi,
+      clientFactory: () => MockClient((request) async {
+        if (request.url.path.endsWith('/manifest')) {
+          headers = request.headers;
+          if (short) {
+            return http.Response(
+              jsonEncode({
+                'schema': 1,
+                'snapshot': source.snapshot,
+                'modelVersion': 'november-test',
+                'total': 1,
+                'unchanged': true,
+              }),
+              200,
+            );
+          }
+        }
+        return source.handle(request);
+      }),
+    );
+    source.rows = {
+      '1': {'matchId': '1'},
+    };
+    await repo.sync();
+    expect(headers['X-Mobile-Snapshot'], isNull);
+    short = true;
+    await repo.sync();
+    expect(headers['X-Mobile-Snapshot'], source.snapshot);
+    expect(repo.lastError, isNull);
+    expect(repo.completed, 0);
+    expect(source.batches, 1);
+    expect(await repo.matchDetails('1'), isNotNull);
+  });
 
   test('server caches are isolated and reappear when switching back', () async {
     source.rows = {

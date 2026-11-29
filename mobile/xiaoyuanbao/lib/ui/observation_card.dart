@@ -33,10 +33,51 @@ class _ObservationCardState extends State<ObservationCard> {
   String? _error;
   int _loadSequence = 0;
 
+  late SportteryCardValues _markets;
+  bool _enhanced = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _readMarkets();
+  }
+
+  void _readMarkets() {
+    final row = widget.row;
+    _markets = sportteryCardValues(row);
+    final view = ObservationView(row);
+    _enhanced = view.secondaryEnhanced;
+    // Old compact records have neither the card fields nor the full market list.
+    // Look up only a visible lottery fixture, from its existing offline payload.
+    if ((row['sportteryCard'] == null ||
+            (row['secondaryEnhanced'] == null &&
+                view.secondaryLabel == '二次保留')) &&
+        view.sporttery &&
+        !object(row['frontendAnalysis']).containsKey('roiSimulation') &&
+        widget.loadDetails != null) {
+      _readLegacyMarkets(row);
+    }
+  }
+
+  Future<void> _readLegacyMarkets(Json row) async {
+    try {
+      final full = await widget.loadDetails!();
+      if (full != null && mounted && identical(widget.row, row)) {
+        setState(() {
+          _markets = sportteryCardValues(full);
+          _enhanced = ObservationView(full).secondaryEnhanced;
+        });
+      }
+    } catch (_) {
+      // Keep any saved company quotes visible when the stored details cannot be read.
+    }
+  }
+
   @override
   void didUpdateWidget(covariant ObservationCard oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.row, widget.row)) {
+      _readMarkets();
       _loadSequence++;
       _expanded = false;
       _loading = false;
@@ -89,6 +130,10 @@ class _ObservationCardState extends State<ObservationCard> {
   Widget build(BuildContext context) {
     final row = widget.row, view = ObservationView(widget.row);
     final probs = view.probabilities;
+    final secondary = _enhanced ? '二次增强' : view.secondaryLabel;
+    final showSecondaryBadge =
+        view.selected &&
+        (_enhanced || secondary == '二次剔除' || secondary == '二次保留');
     return Container(
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
@@ -197,6 +242,36 @@ class _ObservationCardState extends State<ObservationCard> {
                               fontSize: 13,
                               color: _blue,
                               fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      if (showSecondaryBadge)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: secondary == '二次剔除'
+                                  ? const Color(0xFFFFECEC)
+                                  : _enhanced
+                                  ? const Color(0xFFF0EAFE)
+                                  : const Color(0xFFE6F5EF),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              secondary,
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                                color: secondary == '二次剔除'
+                                    ? _red
+                                    : _enhanced
+                                    ? const Color(0xFF6838A7)
+                                    : _green,
+                              ),
                             ),
                           ),
                         ),
@@ -359,51 +434,7 @@ class _ObservationCardState extends State<ObservationCard> {
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-            child: Semantics(
-              label: '即时赔率差值：威廉减体彩，依次为胜、平、负',
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    '威廉−体彩',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: _muted,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  ...List.generate(3, (i) {
-                    final value = view.differences[i];
-                    return Expanded(
-                      child: Wrap(
-                        alignment: WrapAlignment.end,
-                        spacing: 3,
-                        children: [
-                          Text(
-                            ['胜', '平', '负'][i],
-                            style: const TextStyle(fontSize: 13, color: _muted),
-                          ),
-                          Text(
-                            value == null
-                                ? '—'
-                                : '${value > 0 ? '+' : ''}${value.toStringAsFixed(2)}',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w700,
-                              color: value == null || value == 0
-                                  ? _muted
-                                  : value > 0
-                                  ? _red
-                                  : _green,
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  }),
-                ],
-              ),
-            ),
+            child: _oddsTable(view),
           ),
           Container(
             decoration: const BoxDecoration(
@@ -412,12 +443,15 @@ class _ObservationCardState extends State<ObservationCard> {
             padding: const EdgeInsets.only(left: 14, right: 4),
             child: Row(
               children: [
-                Expanded(
-                  child: Text(
-                    view.secondaryLabel,
-                    style: const TextStyle(fontSize: 12, color: _muted),
+                if (showSecondaryBadge)
+                  const Spacer()
+                else
+                  Expanded(
+                    child: Text(
+                      secondary,
+                      style: const TextStyle(fontSize: 12, color: _muted),
+                    ),
                   ),
-                ),
                 TextButton(
                   onPressed: _toggle,
                   child: Row(
@@ -461,6 +495,72 @@ class _ObservationCardState extends State<ObservationCard> {
           if (_expanded && _details != null) ObservationDetails(row: _details!),
         ],
       ),
+    );
+  }
+
+  Widget _oddsTable(ObservationView view) {
+    final differences = view.differences;
+    Widget cell(String value, Color color, {bool title = false}) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Text(
+        value,
+        textAlign: title ? TextAlign.left : TextAlign.right,
+        style: TextStyle(
+          fontSize: title ? 13 : 15,
+          color: color,
+          fontWeight: title ? FontWeight.w600 : FontWeight.w700,
+        ),
+      ),
+    );
+    TableRow values(String label, List<String> values, List<Color> colors) =>
+        TableRow(
+          children: [
+            cell(label, _muted, title: true),
+            for (var i = 0; i < 3; i++)
+              cell(values[i], values[i] == '—' ? _muted : colors[i]),
+          ],
+        );
+    return Table(
+      defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+      columnWidths: const {0: IntrinsicColumnWidth()},
+      children: [
+        TableRow(
+          children: [
+            const SizedBox.shrink(),
+            for (final direction in ['主胜', '平局', '客胜'])
+              Text(
+                direction,
+                textAlign: TextAlign.right,
+                style: const TextStyle(fontSize: 13, color: _muted),
+              ),
+          ],
+        ),
+        values(
+          '威廉−体彩',
+          [
+            for (final d in differences)
+              d == null ? '—' : '${d > 0 ? '+' : ''}${decimal(d)}',
+          ],
+          [
+            for (final d in differences)
+              d == null || d == 0
+                  ? _muted
+                  : d > 0
+                  ? _red
+                  : _green,
+          ],
+        ),
+        values(
+          '竞彩赔率',
+          [for (final price in _markets.odds) decimal(price)],
+          const [Color(0xFF704397), Color(0xFF704397), Color(0xFF704397)],
+        ),
+        values(
+          '模拟支持率',
+          [for (final share in _markets.simulatedShares) percent(share)],
+          const [_blue, _blue, _blue],
+        ),
+      ],
     );
   }
 

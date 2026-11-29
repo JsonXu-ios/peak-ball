@@ -255,6 +255,7 @@
             </div>
             <p class="text-lg font-black truncate">{{ item.home }}</p>
             <p v-if="viewMode !== 'minimal'" class="text-xs text-slate-500 mt-1">{{ rankLabel(item.homeRank) }}</p>
+            <p v-if="viewMode === 'full' && item.homeCup" class="mt-1 text-xs font-bold text-slate-700">杯赛积分 {{ item.homeCup.points ?? '—' }} · 已赛 {{ item.homeCup.played ?? '—' }}</p>
           </div>
           <div class="col-span-2 text-center">
             <p class="text-[11px] text-slate-500 font-bold">{{ matchScoreText(item) }}</p>
@@ -270,6 +271,7 @@
             </div>
             <p class="text-lg font-black truncate">{{ item.guest }}</p>
             <p v-if="viewMode !== 'minimal'" class="text-xs text-slate-500 mt-1">{{ rankLabel(item.guestRank) }}</p>
+            <p v-if="viewMode === 'full' && item.guestCup" class="mt-1 text-xs font-bold text-slate-700">杯赛积分 {{ item.guestCup.points ?? '—' }} · 已赛 {{ item.guestCup.played ?? '—' }}</p>
           </div>
         </section>
 

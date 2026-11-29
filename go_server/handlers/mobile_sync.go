@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"go_server/database"
 	"go_server/internal/drawmodeldata"
+	"go_server/internal/jcgoalsmodel"
 	"go_server/models"
 	"gorm.io/gorm"
 )
@@ -53,15 +55,24 @@ type mobileSyncFlight struct {
 	manifest mobileSyncManifest
 	err      error
 }
+type mobileSyncReuse func(id, input string) (bool, error)
+
+// This index is private to the exporter. Old clients still read the same immutable snapshots.
+type mobileSyncIndex struct {
+	Source   string
+	Snapshot string
+	Inputs   map[string]string
+}
+
 type mobileSyncStore struct {
-	mu         sync.Mutex
-	root       string
-	flight     *mobileSyncFlight
-	lastSource string
-	last       mobileSyncManifest
-	indexes    map[string]map[string]string
-	source     func(context.Context) (string, error)
-	export     func(context.Context, func(string, []byte) error) (string, error)
+	mu      sync.Mutex
+	root    string
+	flight  *mobileSyncFlight
+	index   mobileSyncIndex
+	last    mobileSyncManifest
+	indexes map[string]map[string]string
+	source  func(context.Context) (string, error)
+	export  func(context.Context, mobileSyncReuse, func(string, []byte) error) (string, error)
 }
 
 func newMobileSyncStore(root string) *mobileSyncStore {
@@ -118,26 +129,33 @@ func mobileSyncValidHash(value string) bool {
 }
 
 func (s *mobileSyncStore) manifest(ctx context.Context) (mobileSyncManifest, error) {
-	s.mu.Lock()
-	if current := s.flight; current != nil {
-		s.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return mobileSyncManifest{}, ctx.Err()
-		case <-current.done:
-			return current.manifest, current.err
-		}
+	if err := ctx.Err(); err != nil {
+		return mobileSyncManifest{}, err
 	}
-	flight := &mobileSyncFlight{done: make(chan struct{})}
-	s.flight = flight
-	s.mu.Unlock()
-	manifest, err := s.build(ctx)
 	s.mu.Lock()
-	flight.manifest, flight.err = manifest, err
-	s.flight = nil
-	close(flight.done)
+	flight := s.flight
+	if flight == nil {
+		flight = &mobileSyncFlight{done: make(chan struct{})}
+		s.flight = flight
+		// A phone timing out or switching Wi-Fi must not discard work for everyone.
+		go func() {
+			buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+			defer cancel()
+			manifest, err := s.build(buildCtx)
+			s.mu.Lock()
+			flight.manifest, flight.err = manifest, err
+			s.flight = nil
+			close(flight.done)
+			s.mu.Unlock()
+		}()
+	}
 	s.mu.Unlock()
-	return manifest, err
+	select {
+	case <-ctx.Done():
+		return mobileSyncManifest{}, ctx.Err()
+	case <-flight.done:
+		return flight.manifest, flight.err
+	}
 }
 
 func (s *mobileSyncStore) build(ctx context.Context) (mobileSyncManifest, error) {
@@ -145,7 +163,19 @@ func (s *mobileSyncStore) build(ctx context.Context) (mobileSyncManifest, error)
 	if err != nil {
 		return mobileSyncManifest{}, err
 	}
-	if version == s.lastSource && s.last.Snapshot != "" {
+	if s.last.Snapshot == "" {
+		var index mobileSyncIndex
+		data, err := os.ReadFile(filepath.Join(s.root, "sync-index.json"))
+		if err == nil && json.Unmarshal(data, &index) == nil && mobileSyncValidHash(index.Snapshot) {
+			data, err = os.ReadFile(filepath.Join(s.root, index.Snapshot, "manifest.json"))
+			var saved mobileSyncManifest
+			if err == nil && json.Unmarshal(data, &saved) == nil && saved.Snapshot == index.Snapshot &&
+				saved.Total == len(saved.Entries) && saved.Snapshot == drawObservationDigest([]interface{}{saved.Schema, saved.ModelVersion, saved.Entries}) {
+				s.index, s.last = index, saved
+			}
+		}
+	}
+	if version == s.index.Source && s.last.Snapshot != "" {
 		if _, err := os.Stat(filepath.Join(s.root, s.last.Snapshot, "manifest.json")); err == nil {
 			return s.last, nil
 		}
@@ -160,7 +190,34 @@ func (s *mobileSyncStore) build(ctx context.Context) (mobileSyncManifest, error)
 	defer os.RemoveAll(staging)
 	entries := []mobileSyncEntry{}
 	seen := map[string]bool{}
-	modelVersion, err := s.export(ctx, func(id string, payload []byte) error {
+	previous := make(map[string]string, len(s.last.Entries))
+	for _, e := range s.last.Entries {
+		previous[e.MatchID] = e.Revision
+	}
+	inputs := make(map[string]string, len(previous))
+	reuse := func(id, input string) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if id == "" || seen[id] {
+			return false, fmt.Errorf("重复或空比赛 ID")
+		}
+		inputs[id] = input
+		revision := previous[id]
+		if revision == "" || input != s.index.Inputs[id] {
+			return false, nil
+		}
+		name := mobileSyncSHA([]byte(id)) + ".json"
+		old := filepath.Join(s.root, s.last.Snapshot, name)
+		// Fall back to regenerating the record on filesystems without hard links.
+		if err := os.Link(old, filepath.Join(staging, name)); err != nil {
+			return false, nil
+		}
+		seen[id] = true
+		entries = append(entries, mobileSyncEntry{MatchID: id, Revision: revision})
+		return true, nil
+	}
+	modelVersion, err := s.export(ctx, reuse, func(id string, payload []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -200,7 +257,21 @@ func (s *mobileSyncStore) build(ctx context.Context) (mobileSyncManifest, error)
 	}
 	// Keep the prior two complete revisions for clients already downloading.
 	s.prune(manifest.Snapshot)
-	s.lastSource, s.last = version, manifest
+	s.index, s.last = mobileSyncIndex{Source: version, Snapshot: manifest.Snapshot, Inputs: inputs}, manifest
+	indexData, err := json.Marshal(s.index)
+	if err != nil {
+		return manifest, err
+	}
+	// The index is only an accelerator. A failed write can be rebuilt next launch.
+	tmp, err := os.CreateTemp(s.root, ".sync-index-*")
+	if err == nil {
+		defer os.Remove(tmp.Name())
+		_, writeErr := tmp.Write(indexData)
+		closeErr := tmp.Close()
+		if writeErr == nil && closeErr == nil {
+			_ = os.Rename(tmp.Name(), filepath.Join(s.root, "sync-index.json"))
+		}
+	}
 	return manifest, nil
 }
 
@@ -284,6 +355,10 @@ func GetMobileSyncManifest(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
+	if c.GetHeader("X-Mobile-Snapshot") == manifest.Snapshot {
+		mobileSyncJSON(c, gin.H{"schema": manifest.Schema, "snapshot": manifest.Snapshot, "modelVersion": manifest.ModelVersion, "total": manifest.Total, "unchanged": true})
+		return
+	}
 	mobileSyncJSON(c, manifest)
 }
 func GetMobileSyncBatch(c *gin.Context) {
@@ -349,14 +424,16 @@ func mobileSyncSourceRevision(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	parts := []interface{}{mobileSyncSchema, drawObservationResultVersion, drawmodeldata.Version(), drawmodeldata.ArtifactSHA256(), drawmodeldata.Threshold(), drawTotalsServingVersion()}
+	parts := []interface{}{mobileSyncNamespace()}
 	for _, table := range []string{"moneys", "money", "history_moneys", "odds_moneys", "pankou_moneys"} {
 		if !schema[table]["match_id"] {
 			continue
 		}
 		columns := []string{}
 		for column := range schema[table] {
-			columns = append(columns, column)
+			if column != "id" && column != "created_at" && column != "updated_at" {
+				columns = append(columns, column)
+			}
 		}
 		sort.Strings(columns)
 		expressions := []string{}
@@ -377,12 +454,34 @@ func mobileSyncSourceRevision(ctx context.Context) (string, error) {
 	return drawObservationDigest(parts), nil
 }
 
-func mobileSyncExport(ctx context.Context, emit func(string, []byte) error) (string, error) {
+// Bump the observation result version when the exported calculation changes.
+// Recompiling a service with identical data and rules can reuse its persisted index.
+var mobileSyncGoalsArtifact = sync.OnceValue(jcgoalsmodel.ArtifactSHA256)
+
+func mobileSyncNamespace() string {
+	return drawObservationDigest([]interface{}{mobileSyncSchema, drawObservationResultVersion,
+		drawmodeldata.Version(), drawmodeldata.ArtifactSHA256(), drawmodeldata.Threshold(),
+		drawObservationSelectionVersion, drawObservationSecondaryVersion, drawScoreRecommendationVersion,
+		drawObservationNonSportteryVersion, drawTotalsServingVersion(), mobileSyncGoalsArtifact()})
+}
+
+// Use the same history projection as drawObservationReadFrontend. Extra raw
+// fields remain part of the offline payload but do not become new model inputs.
+func mobileSyncFrontend(match models.Money, h models.HistoryMoney, o models.OddsMoney, p models.PankouMoney) drawObservationFrontendEnrichment {
+	history := models.HistoryMoney{MatchId: h.MatchId, LeagueStat: h.LeagueStat, AgainstSummary: h.AgainstSummary,
+		AgainstList: h.AgainstList, RecentHomeList: h.RecentHomeList, RecentGuestList: h.RecentGuestList}
+	o.ID, o.Date, o.CreatedAt, o.UpdatedAt = 0, time.Time{}, time.Time{}, time.Time{}
+	o.RiseAndFall = nil
+	p.ID, p.Date, p.CreatedAt, p.UpdatedAt = 0, time.Time{}, time.Time{}, time.Time{}
+	return drawObservationModelFrontend(match, history, o, p)
+}
+
+func mobileSyncExport(ctx context.Context, reuse mobileSyncReuse, emit func(string, []byte) error) (string, error) {
 	if database.DB == nil {
 		return "", fmt.Errorf("数据库尚未连接")
 	}
 	modelVersion := drawmodeldata.Version()
-	modelDigest := drawmodeldata.ArtifactSHA256()
+	namespace := mobileSyncNamespace()
 	err := database.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		loaders := drawObservationSQLLoadersForDB(func() *gorm.DB { return tx })
 		loaders.research = false
@@ -392,17 +491,19 @@ func mobileSyncExport(ctx context.Context, emit func(string, []byte) error) (str
 			return err
 		}
 		query := drawObservationQuery{mode: "today", scope: "all", start: "0001-01-01", end: "9999-12-31", page: 1, size: 100, matchStatus: "all", selection: "all"}
-		for {
-			response, err := cache.read(query)
-			if err != nil {
-				return err
-			}
-			ids := make([]string, len(response.Items))
-			for i, row := range response.Items {
-				ids[i] = row.MatchID
+		day, err := core.day(query, loaders)
+		if err != nil {
+			return err
+		}
+		for offset := 0; offset < len(day.targets); offset += query.size {
+			targets := day.targets[offset:min(offset+query.size, len(day.targets))]
+			page := buildDrawObservations(drawObservationData{Targets: targets, coverage: day.coverage, summary: &core.summary, window: core.window}, query)
+			ids := make([]string, 0, len(page.Items))
+			for _, row := range page.Items {
+				ids = append(ids, row.MatchID)
 			}
 			if len(ids) == 0 {
-				break
+				continue
 			}
 			main := map[string]models.Money{}
 			history := map[string]models.HistoryMoney{}
@@ -446,7 +547,71 @@ func mobileSyncExport(ctx context.Context, emit func(string, []byte) error) (str
 					pankou[row.MatchId] = row
 				}
 			}
-			for _, row := range response.Items {
+			changed := make([]drawObservationItem, 0, len(page.Items))
+			for _, row := range page.Items {
+				id := row.MatchID
+				// Include the derived pre-match windows: another fixture's corrected
+				// score can change this fixture even when all its own rows are untouched.
+				h, hasH := history[id]
+				o, hasO := odds[id]
+				p, hasP := pankou[id]
+				m := main[id]
+				m.ID, m.CreatedAt, m.UpdatedAt = 0, time.Time{}, time.Time{}
+				h.ID, h.CreatedAt, h.UpdatedAt = 0, time.Time{}, time.Time{}
+				o.ID, o.CreatedAt, o.UpdatedAt = 0, time.Time{}, time.Time{}
+				p.ID, p.CreatedAt, p.UpdatedAt = 0, time.Time{}, time.Time{}
+				input, err := json.Marshal([]interface{}{namespace, row, m, hasH, h, hasO, o, hasP, p})
+				if err != nil {
+					return err
+				}
+				ok, err := reuse(id, mobileSyncSHA(input))
+				if err != nil {
+					return err
+				}
+				if !ok {
+					changed = append(changed, row)
+				}
+			}
+			if len(changed) == 0 {
+				continue
+			}
+			// The transaction already fetched these four tables. Populate only this
+			// page's cache and let the regular enrichment code apply the predictions.
+			matchInputs := make(map[string]models.Money, len(targets))
+			for _, target := range targets {
+				m := target.Match
+				if drawContains(target.Sources, "moneys") {
+					m.HomeRank, m.GuestRank = main[m.MatchId].HomeRank, main[m.MatchId].GuestRank
+				}
+				matchInputs[m.MatchId] = m
+			}
+			values := make([]drawObservationFrontendEnrichment, len(changed))
+			workers := min(4, runtime.GOMAXPROCS(0), len(changed))
+			var group sync.WaitGroup
+			for worker := 0; worker < workers; worker++ {
+				group.Add(1)
+				go func(start int) {
+					defer group.Done()
+					for i := start; i < len(changed) && ctx.Err() == nil; i += workers {
+						id := changed[i].MatchID
+						values[i] = mobileSyncFrontend(matchInputs[id], history[id], odds[id], pankou[id])
+					}
+				}(worker)
+			}
+			group.Wait()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			for i, row := range changed {
+				core.frontendCache[row.MatchID] = values[i]
+				core.euroCache[row.MatchID] = values[i].euro
+			}
+			if err := core.enrich(changed, targets, loaders); err != nil {
+				return err
+			}
+			clear(core.frontendCache)
+			clear(core.euroCache)
+			for _, row := range changed {
 				row.FrontendAnalysis = drawObservationFrontendWithoutSimulatedHandicap(row.FrontendAnalysis)
 				payload := struct {
 					drawObservationItem
@@ -472,12 +637,8 @@ func mobileSyncExport(ctx context.Context, emit func(string, []byte) error) (str
 					return err
 				}
 			}
-			if query.page*query.size >= response.Total {
-				break
-			}
-			query.page++
 		}
-		if drawmodeldata.Version() != modelVersion || drawmodeldata.ArtifactSHA256() != modelDigest {
+		if mobileSyncNamespace() != namespace {
 			return fmt.Errorf("模型正在更新，请重新同步")
 		}
 		return nil

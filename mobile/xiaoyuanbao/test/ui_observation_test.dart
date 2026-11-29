@@ -52,14 +52,36 @@ Json fixture({bool confirmed = true, int home = 1, int away = 2}) => {
     ],
     'reason': '基于历史进球与盘口',
   },
+  'goalsLine': {
+    'latest': '三球半/四球',
+    'openingOdds': ['0.95', '0.85'],
+    'latestOdds': ['1.25', '0.63'],
+  },
+  'asianHandicap': {
+    'source': 'odds_moneys',
+    'company': '澳门',
+    'latest': '半球',
+    'latestOdds': [0.9, 0.95],
+  },
   'frontendAnalysis': {
     'averageEuroOdds': [2.05, 3.4, 3.25],
     'winProbability': 46.2,
     'drawProbability': 28.1,
     'loseProbability': 25.7,
+    'yapantouzhu': [62.5, 37.5],
+    'qiushutouzhu': [34.7, 65.3, 1.5, 2.6],
     'roiSimulation': {
       'totalStake': 50000000,
       'markets': [
+        {
+          'key': 'sportterySim',
+          'simulated': true,
+          'oddsAvailable': true,
+          'bookmakerByOutcome': [
+            for (final row in [('home', 60), ('draw', 20), ('away', 20)])
+              {'outcome': row.$1, 'retailShare': row.$2, 'odds': 4.0},
+          ],
+        },
         {
           'key': 'sporttery',
           'name': '竞彩胜平负',
@@ -151,6 +173,7 @@ Json fixture({bool confirmed = true, int home = 1, int away = 2}) => {
 class FakeRepository extends ObservationRepository {
   FakeRepository(this.matches);
   int detailReads = 0;
+  Json? fullRecord;
   bool failDetails = false;
   @override
   String? logoProgress;
@@ -197,7 +220,8 @@ class FakeRepository extends ObservationRepository {
   Future<Json?> matchDetails(String id) async {
     detailReads++;
     if (failDetails) throw StateError('缓存读取测试失败');
-    return matches.where((row) => row['matchId'] == id).firstOrNull;
+    return fullRecord ??
+        matches.where((row) => row['matchId'] == id).firstOrNull;
   }
 }
 
@@ -220,6 +244,25 @@ Future<void> capture(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('VIPC cup points and games remain available without a ranking', () {
+    final view = ObservationView({
+      'home': '甲',
+      'guest': '乙',
+      'history': {
+        'leagueSummary': {
+          'cupRank': [
+            {'teamName': '乙', 'game': '4', 'point': '0'},
+            {'teamName': '甲', 'game': '4', 'point': '10'},
+          ],
+        },
+      },
+    });
+    expect(view.standingPoints(true), 10);
+    expect(view.standingPoints(false), 0);
+    expect(view.standing(true)['game'], '4');
+    expect(view.standing(true)['rank'], isNull);
+  });
+
   test(
     'standings and form keep the team perspective and preserve zero and deductions',
     () {
@@ -375,6 +418,29 @@ void main() {
       await capture(tester, boundary, 'home-${width.toInt()}');
       await tester.drag(find.byType(CustomScrollView), const Offset(0, -510));
       await tester.pumpAndSettle();
+      final table = find.ancestor(
+        of: find.text('威廉−体彩'),
+        matching: find.byType(Table),
+      );
+      final rowPositions = ['威廉−体彩', '竞彩赔率', '模拟支持率']
+          .map(
+            (l) => tester
+                .getTopLeft(find.descendant(of: table, matching: find.text(l)))
+                .dy,
+          )
+          .toList();
+      expect(rowPositions[0], lessThan(rowPositions[1]));
+      expect(rowPositions[1], lessThan(rowPositions[2]));
+      for (final value in ['1.90', '3.45', '3.10', '60.0%']) {
+        expect(
+          find.descendant(of: table, matching: find.text(value)),
+          findsOneWidget,
+        );
+      }
+      expect(
+        find.descendant(of: table, matching: find.text('20.0%')),
+        findsNWidgets(2),
+      );
       expect(find.text('+0.15'), findsNWidgets(2));
       expect(find.text('-0.05'), findsOneWidget);
       expect(find.text('主次均未命中'), findsOneWidget);
@@ -386,16 +452,104 @@ void main() {
       expect(repo.detailReads, 1);
       expect(find.text('15'), findsOneWidget);
       expect(find.text('0'), findsOneWidget);
-      expect(find.text('胜'), findsOneWidget);
+      expect(
+        find.descendant(of: table, matching: find.text('主胜')),
+        findsOneWidget,
+      );
       await tester.ensureVisible(find.text('盈亏').last);
       await tester.tap(find.text('盈亏').last);
       await tester.pumpAndSettle();
       await tester.drag(find.byType(CustomScrollView), const Offset(0, -380));
       await tester.pumpAndSettle();
-      expect(find.text('55.1%'), findsOneWidget);
-      expect(find.text('−234.5万'), findsOneWidget);
+      expect(find.byKey(const ValueKey('profit-support-tree')), findsNothing);
+      final settlement = find.byKey(const ValueKey('profit-settlement-tree'));
+      Finder inTree(Finder tree, String label) =>
+          find.descendant(of: tree, matching: find.text(label));
+      for (final source in ['竞彩盈亏', '欧赔盈亏', '让球盈亏']) {
+        expect(inTree(settlement, source), findsNWidgets(3));
+      }
+      expect(inTree(settlement, '亚盘热度'), findsNWidgets(2));
+      expect(inTree(settlement, '大小球投注盈亏（三球半/四球）'), findsOneWidget);
+      expect(inTree(settlement, '投注热度 34.7%'), findsOneWidget);
+      expect(inTree(settlement, '投注热度 65.3%'), findsOneWidget);
+      for (final value in [
+        '大小球赔率 2.25',
+        '大小球赔率 1.63',
+        '盈亏率 +21.9%',
+        '盈亏率 -6.4%',
+      ]) {
+        expect(inTree(settlement, value), findsOneWidget);
+      }
+      expect(inTree(settlement, '+1096.3万'), findsOneWidget);
+      expect(inTree(settlement, '−322.0万'), findsOneWidget);
+      // Each outcome has two paired charts, both on the same axis.
+      for (final label in ['主胜', '平局', '客胜']) {
+        final i = ['主胜', '平局', '客胜'].indexOf(label);
+        final header = tester.getTopLeft(inTree(settlement, label)).dy;
+        final actual = tester.getTopLeft(inTree(settlement, '竞彩盈亏').at(i)).dy;
+        final simulated = tester
+            .getTopLeft(
+              find.descendant(
+                of: find.byKey(ValueKey('profit-竞彩盈亏-$i')),
+                matching: find.bySemanticsLabel(RegExp(r'^模拟盈亏 ')),
+              ),
+            )
+            .dy;
+        final european = tester.getTopLeft(inTree(settlement, '欧赔盈亏').at(i)).dy;
+        expect(header, lessThan(actual));
+        expect(actual, lessThan(simulated));
+        expect(simulated, lessThan(european));
+        if (i < 2) {
+          expect(
+            european,
+            lessThan(tester.getTopLeft(inTree(settlement, ['平局', '客胜'][i])).dy),
+          );
+        }
+      }
+      final labels = ['竞彩赔率 1.90', '竞彩支持率 55.1%', '盈亏率 -4.7%']
+          .map((label) => tester.getTopLeft(inTree(settlement, label).first))
+          .toList();
+      expect(labels[0].dx, labels[1].dx);
+      expect(labels[1].dx, labels[2].dx);
+      expect(labels[0].dy, lessThan(labels[1].dy));
+      expect(labels[1].dy, lessThan(labels[2].dy));
+      expect(inTree(settlement, '竞彩支持率 55.1%'), findsOneWidget);
+      expect(inTree(settlement, '模拟支持率 60.0%'), findsNWidgets(2));
+      expect(inTree(settlement, '隐含概率 46.2%'), findsOneWidget);
+      expect(inTree(settlement, '热度 62.5%'), findsOneWidget);
+      expect(inTree(settlement, '支持率 —'), findsNWidgets(3));
+      expect(inTree(settlement, '−234.5万'), findsOneWidget);
+      expect(inTree(settlement, '−700.0万'), findsOneWidget);
+      expect(inTree(settlement, '盈亏率 -14.0%'), findsNothing);
+      expect(inTree(settlement, '竞彩赔率 1.90'), findsOneWidget);
+      expect(inTree(settlement, '竞彩赔率 3.45'), findsOneWidget);
+      expect(inTree(settlement, '竞彩赔率 3.10'), findsOneWidget);
+      for (final price in ['2.05', '3.40', '3.25']) {
+        expect(inTree(settlement, '威廉赔率 $price'), findsOneWidget);
+      }
+      final euroHome = find.byKey(const ValueKey('profit-欧赔盈亏-0'));
+      expect(inTree(euroHome, '+264.5万'), findsOneWidget);
+      expect(inTree(euroHome, '−1150.0万'), findsOneWidget);
+      final primaryLabel = tester.getCenter(inTree(euroHome, '+264.5万'));
+      final simulatedLabel = tester.getCenter(inTree(euroHome, '−1150.0万'));
+      final simulatedShare = tester.getCenter(inTree(euroHome, '模拟支持率 60.0%'));
+      expect((simulatedShare.dy - simulatedLabel.dy).abs(), lessThan(10));
+      expect(simulatedLabel.dy, greaterThan(primaryLabel.dy));
+      expect(simulatedLabel.dx, lessThan(primaryLabel.dx));
+      expect(inTree(settlement, '模拟盈亏'), findsNothing);
+      expect(find.bySemanticsLabel(RegExp(r'^模拟盈亏 ')), findsNWidgets(6));
+      expect(find.bySemanticsLabel('模拟盈亏 −1150.0万'), findsOneWidget);
+      expect(inTree(settlement, '−937.5万'), findsOneWidget);
+      expect(inTree(settlement, '让球赔率 —'), findsNWidgets(3));
+      expect(find.text('收起测算明细'), findsNothing);
+      expect(find.text('查看赔率与盈亏率'), findsNothing);
+      await Scrollable.ensureVisible(
+        tester.element(inTree(settlement, '胜平负')),
+        alignment: .12,
+      );
+      await tester.pumpAndSettle();
+      await capture(tester, boundary, 'profit-outcomes-${width.toInt()}');
       expect(tester.takeException(), isNull);
-      await capture(tester, boundary, 'profit-${width.toInt()}');
     });
   }
 
@@ -470,6 +624,74 @@ void main() {
     },
   );
 
+  testWidgets(
+    'euro quote uses William then Bet365 per outcome, otherwise blank',
+    (tester) async {
+      final row = fixture();
+      row['companyQuotes'] = [
+        {
+          'key': 'william',
+          'euroOdds': {
+            'latest': ['1.91', null, 0],
+          },
+        },
+        {
+          'key': 'bet365',
+          'euroOdds': {
+            'latest': ['2.08', '3.80', ''],
+          },
+        },
+      ];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(child: ObservationDetails(row: row)),
+          ),
+        ),
+      );
+      await tester.tap(find.text('盈亏'));
+      await tester.pumpAndSettle();
+      expect(find.text('威廉赔率 1.91'), findsOneWidget);
+      expect(find.text('Bet365赔率 3.80'), findsOneWidget);
+      expect(find.text('欧赔 '), findsOneWidget);
+      expect(find.text('Bet365赔率 2.08'), findsNothing);
+      final euroDraw = find.byKey(const ValueKey('profit-欧赔盈亏-1'));
+      expect(
+        find.descendant(
+          of: euroDraw,
+          matching: find.bySemanticsLabel('模拟盈亏 +1200.0万'),
+        ),
+        findsOneWidget,
+      );
+      final euroAway = find.byKey(const ValueKey('profit-欧赔盈亏-2'));
+      expect(
+        find.descendant(of: euroAway, matching: find.text('盈亏率 —')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets('missing under water only suppresses the under settlement', (
+    tester,
+  ) async {
+    final row = fixture();
+    (row['goalsLine'] as Map)['latestOdds'] = ['1.25', null];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(child: ObservationDetails(row: row)),
+        ),
+      ),
+    );
+    await tester.tap(find.text('盈亏'));
+    await tester.pumpAndSettle();
+    expect(find.text('大小球赔率 2.25'), findsOneWidget);
+    expect(find.text('大小球赔率 —'), findsOneWidget);
+    expect(find.text('盈亏率 +21.9%'), findsOneWidget);
+    expect(find.text('盈亏率 -6.4%'), findsNothing);
+    expect(find.text('投注热度 65.3%'), findsOneWidget);
+  });
+
   final previewMatch = Platform.environment['YUANBAO_HISTORY_SAMPLE'];
   testWidgets(
     'renders a saved match with the full team form strips',
@@ -514,9 +736,46 @@ void main() {
       );
       expect(tester.takeException(), isNull);
       await capture(tester, boundary, 'history-${row['matchId']}');
+      await tester.tap(find.text('盈亏'));
+      await tester.pumpAndSettle();
+      final tree = find.byKey(const ValueKey('profit-settlement-tree'));
+      final section = find.descendant(of: tree, matching: find.text('庄家盈亏'));
+      await Scrollable.ensureVisible(tester.element(section), alignment: .12);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      await capture(tester, boundary, 'profit-settlement-${row['matchId']}');
+      await Scrollable.ensureVisible(tester.element(find.text('大球全赢')));
+      await tester.pumpAndSettle();
+      await capture(tester, boundary, 'profit-goals-heat-${row['matchId']}');
     },
     skip: previewMatch == null,
   );
+
+  for (final decision in {'rejected': '二次剔除', 'retained': '二次保留'}.entries) {
+    testWidgets(
+      'collapsed cached card shows ${decision.value} beside the primary pick',
+      (tester) async {
+        final row = fixture(confirmed: false)
+          ..['home'] = '哥伦布机员'
+          ..['guest'] = '迈阿密国际';
+        row['secondaryDecision'] = {
+          'version': 'secondary-v4-h2h-required',
+          'threshold': .225,
+          'minimumHeadToHead': 1,
+          'headToHeadSample': 11,
+          'decision': decision.key,
+        };
+        final repo = FakeRepository([row]);
+        await mount(tester, repo, 320, GlobalKey(), scale: 1.3);
+        final primary = tester.getRect(find.text('入选平'));
+        final badge = tester.getRect(find.text(decision.value));
+        expect(badge.center.dx, closeTo(primary.center.dx, 1));
+        expect(badge.top - primary.bottom, inInclusiveRange(0, 20));
+        expect(repo.detailReads, 0);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 
   testWidgets('missing data and enlarged text stay usable', (tester) async {
     final boundary = GlobalKey(),
@@ -591,6 +850,66 @@ void main() {
       expect(find.text('比赛列表'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'enhanced badge uses disjoint minima from existing offline details',
+    (tester) async {
+      final full = fixture();
+      final analysis = full['frontendAnalysis'] as Map;
+      final official = <double>[-10, 0, 4];
+      analysis['weightedFeatureInputs'] = {'officialProfitRates': official};
+      analysis['roiSimulation'] = {
+        'markets': [
+          {
+            'key': 'simulation',
+            'simulated': true,
+            'oddsAvailable': true,
+            'bookmakerByOutcome': [
+              for (final d in ['home', 'draw', 'away'])
+                {
+                  'outcome': d,
+                  'available': true,
+                  'odds': 2,
+                  'totalStake': 100,
+                  'bookmakerProfit': d == 'away' ? -8 : 1,
+                },
+            ],
+          },
+        ],
+      };
+      final summary = fixture()..['sportteryCard'] = {};
+      (summary['frontendAnalysis'] as Map).remove('roiSimulation');
+      final repo = FakeRepository([summary])..fullRecord = full;
+      await mount(tester, repo, 320, GlobalKey(), scale: 1.3);
+      expect(find.text('二次增强'), findsOneWidget);
+      expect(repo.detailReads, 1);
+      expect(tester.takeException(), isNull);
+      official[2] =
+          -10; // Tied official minimum overlaps the simulated away minimum.
+      expect(ObservationView(full).secondaryEnhanced, isFalse);
+      official[2] = 4;
+      (full['secondaryDecision'] as Map)['decision'] = 'rejected';
+      expect(ObservationView(full).secondaryEnhanced, isFalse);
+    },
+  );
+
+  testWidgets('older summary reads missing markets from local details', (
+    tester,
+  ) async {
+    final summary = fixture();
+    (summary['frontendAnalysis'] as Map).remove('roiSimulation');
+    final repo = FakeRepository([summary])..fullRecord = fixture();
+    await mount(tester, repo, 390, GlobalKey());
+    final table = find.ancestor(
+      of: find.text('威廉−体彩'),
+      matching: find.byType(Table),
+    );
+    expect(
+      find.descendant(of: table, matching: find.text('60.0%')),
+      findsOneWidget,
+    );
+    expect(repo.detailReads, 1);
+  });
 
   testWidgets('detail failure can retry locally without another sync', (
     tester,

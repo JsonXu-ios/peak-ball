@@ -359,6 +359,8 @@ export interface AnalysisMatch {
   guestLogo: string
   homeRank: string
   guestRank: string
+  homeCup?: { points: number | null; played: number | null }
+  guestCup?: { points: number | null; played: number | null }
   winProbability: number
   drawProbability: number
   loseProbability: number

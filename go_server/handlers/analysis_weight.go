@@ -165,22 +165,21 @@ func buildBookmakerMarkets(response *analysisMatchResponse, retailDistribution [
 				marketDistribution = distribution
 				marketRetailAvailable = true
 			}
-			// 非竞彩比赛没有官方指数：用平均欧赔模拟竞彩指数，让盈亏测算不缺位。
-			if !oddsAvailable(source.Odds) {
-				if simulatedOdds, ok := simulatedSportteryOdds(response); ok {
-					source.Odds = simulatedOdds
-					source.Name = "竞彩模拟"
-					marketSimulated = true
-				}
+			// Without an official price only the simulated support can be shown.
+			if _, officialSupport := sportterySupportDistribution(trade); !oddsAvailable(source.Odds) && !officialSupport {
+				marketSimulated = true
+				source.Name = "竞彩模拟"
+				marketDistribution, marketRetailAvailable = sanhuDistribution(*response)
 			}
 		}
 
 		market := buildBookmakerMarket(source, marketDistribution, marketRetailAvailable)
 		if source.Key == "sporttery" {
-			decorateSportterySpfMarket(&market, trade)
-			if marketSimulated {
+			if !marketSimulated {
+				decorateSportterySpfMarket(&market, trade)
+			} else {
 				market.Simulated = true
-				market.SimulationNote = "模拟数据：指数由平均欧赔按竞彩返还率折算，投注分布来自加权散户心理（亚盘/大小球/历史/近况/均值修正+羊群放大），非竞彩官方数据"
+				market.SimulationNote = "竞彩胜平负赔率缺失，仅显示本地模拟支持率，盈亏暂缺。"
 				// 投注比例和心理误差只来自竞彩官方，模拟盘清空避免误读。
 				market.BettingRatio = nil
 				market.PsychologyError = nil

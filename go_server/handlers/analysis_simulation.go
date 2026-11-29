@@ -1,38 +1,13 @@
 package handlers
 
 import (
-	"fmt"
 	"math"
 )
-
-// 非竞彩比赛的本地模拟层：
-// 1. 模拟竞彩胜平负指数（平均欧赔隐含概率 × 竞彩返还率），让盈亏测算在非竞彩场次也能算出。
-// 2. 模拟冷热指数（欧赔初盘→即时盘变化 + 亚盘投注热度），弥补竞彩官方 hlr/dlr/alr 缺失。
-
-// 竞彩单关实际返还率约 0.85~0.90，取 0.88 作为模拟指数的返还率。
-const simulatedSportteryReturn = 0.88
 
 // 散户羊群放大系数：真实彩民对热门的集中度是凸性的（热门越强，跟风越不成比例，
 // 1.77 级热门可吸走 70%+ 资金），用幂变换 p^γ 模拟。γ=1 表示不放大。
 // 用"竞彩模拟对比 vs 官方支持率"的批量差值回归校准时，只需调这一个值。
 const retailHerdingGamma = 1.8
-
-// simulatedSportteryOdds 用平均欧赔隐含概率生成竞彩风格的胜平负指数。
-func simulatedSportteryOdds(response *analysisMatchResponse) ([3]float64, bool) {
-	odds := response.averageOdds
-	if len(odds) < 3 || odds[0] <= 0 || odds[1] <= 0 || odds[2] <= 0 {
-		return [3]float64{}, false
-	}
-	total := 1/odds[0] + 1/odds[1] + 1/odds[2]
-	if total <= 0 {
-		return [3]float64{}, false
-	}
-	return [3]float64{
-		round2(simulatedSportteryReturn * odds[0] * total),
-		round2(simulatedSportteryReturn * odds[1] * total),
-		round2(simulatedSportteryReturn * odds[2] * total),
-	}, true
-}
 
 // simulatedHotColdIndexes 本地模拟冷热指数（约 -10 ~ +10，正值=资金变热，负值=遇冷）。
 // 依据：欧赔初盘到即时盘的降赔幅度（降赔=真金白银进场），叠加亚盘主客投注热度偏移。
@@ -159,13 +134,12 @@ func simulatedRetailDistribution(in retailWeightInputs) [3]float64 {
 	}
 }
 
-// buildSimulatedSpfCompareMarket 竞彩比赛的模拟对比盘：完全按非竞彩口径
-// （平均欧赔折算指数 + 散户心理分布 + 模拟冷热）再算一遍，并在备注里给出与官方的指数差。
+// The comparison changes the stake distribution and settles at the same official prices.
 func buildSimulatedSpfCompareMarket(response *analysisMatchResponse, official *bookmakerMarketResponse) (bookmakerMarketResponse, bool) {
-	simOdds, ok := simulatedSportteryOdds(response)
-	if !ok {
+	if official == nil || official.Simulated {
 		return bookmakerMarketResponse{}, false
 	}
+	simOdds := [3]float64{official.Odds.Home, official.Odds.Draw, official.Odds.Away}
 	distribution, ok := sanhuDistribution(*response)
 	if !ok {
 		return bookmakerMarketResponse{}, false
@@ -175,13 +149,11 @@ func buildSimulatedSpfCompareMarket(response *analysisMatchResponse, official *b
 	market := buildBookmakerMarket(source, distribution, true)
 	market.Simulated = true
 
-	note := "模拟对比：指数由平均欧赔按竞彩返还率折算，分布用加权散户心理（亚盘/大小球/历史/近况/均值修正+羊群放大），冷热为本地推算"
-	if official != nil && official.OddsAvailable {
-		note += fmt.Sprintf("；与官方指数差 主%+.2f 平%+.2f 客%+.2f",
-			simOdds[0]-official.Odds.Home, simOdds[1]-official.Odds.Draw, simOdds[2]-official.Odds.Away)
-	}
-	market.SimulationNote = note
+	market.SimulationNote = "采用本场竞彩胜平负赔率，按本地模拟支持率测算赔付和盈亏。冷热指数为本地推算。"
 
+	if !market.OddsAvailable {
+		market.SimulationNote = "竞彩胜平负赔率缺失，仅显示本地模拟支持率，盈亏暂缺。"
+	}
 	if hotCold, ok := simulatedHotColdIndexes(response); ok {
 		applySimulatedHotCold(&market, hotCold)
 	}

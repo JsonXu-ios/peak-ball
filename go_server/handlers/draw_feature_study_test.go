@@ -289,6 +289,33 @@ func TestDrawFeatureStudyHistoryAuditFollowsActualFiveSlotsAndKeepsUpdateSeparat
 	}
 }
 
+func TestAsianHeatCrystalPalaceMarket(t *testing.T) {
+	match, history, odds, pankou := drawObservationDisplayFixture()
+	odds.AvgOdds = datatypes.JSON(`{"odds":["2.04","3.77","3.21"]}`)
+	for _, tc := range []struct {
+		water string
+		want  []float64
+	}{
+		{`["1.25","0.63"]`, []float64{48.61, 51.39}},
+		{`["0.63","1.25"]`, []float64{64.58, 35.42}},
+		{`["1.25",null]`, []float64{}},
+	} {
+		pankou.Bet365Asia = datatypes.JSON(`{"companyId":8,"firstPankou":"平手/半球","pankou":"半球/一球","odds":` + tc.water + `}`)
+		got := buildAnalysisFromData(match, history, odds, pankou, sportteryTradeData{})
+		study := drawStudyStrictAsianHeat(odds, pankou)
+		if !reflect.DeepEqual(got.YapanAI, tc.want) {
+			t.Fatalf("water %s: heat = %v, want %v", tc.water, got.YapanAI, tc.want)
+		}
+		if len(tc.want) == 0 {
+			if study.HomeHeat != nil || got.YaPanTouZhu[0] != nil || got.YaPanTouZhu[1] != nil {
+				t.Fatal("partial quote produced heat")
+			}
+		} else if study.HomeHeat == nil || *study.HomeHeat != tc.want[0] || got.YaPanTouZhu[0] != tc.want[0] || got.YaPanTouZhu[1] != tc.want[1] {
+			t.Fatal("research and display heat disagree")
+		}
+	}
+}
+
 func TestDrawFeatureStudyMarketInputsDoNotDependOnTargetOutcome(t *testing.T) {
 	match, history, odds, pankou := drawObservationDisplayFixture()
 	first := drawFeatureStudyBuildRow(match, history, odds, pankou)
@@ -320,7 +347,7 @@ func TestDrawFeatureStudyMissingMarketInputsStayMissing(t *testing.T) {
 		t.Fatal("missing market became generic predictions or zero differences")
 	}
 	// A genuine level handicap is valid; it must not be confused with no record.
-	pankou = models.PankouMoney{AsiaData: datatypes.JSON(`{"asia":[{"companyId":8,"firstPankou":"平手","pankou":"0"}]}`)}
+	pankou = models.PankouMoney{AsiaData: datatypes.JSON(`{"asia":[{"companyId":8,"firstPankou":"平手","pankou":"0","odds":["0.9","0.9"]}]}`)}
 	row = drawFeatureStudyBuildRow(match, history, odds, pankou)
 	if row.HomeHeat == nil || row.AsianLine == nil || *row.AsianLine != 0 {
 		t.Fatal("real level handicap was dropped")

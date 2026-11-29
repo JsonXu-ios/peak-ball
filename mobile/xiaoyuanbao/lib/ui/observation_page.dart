@@ -48,6 +48,10 @@ class _ObservationPageState extends State<ObservationPage>
   void _autoCheck() {
     if (!_active || repo.isSyncing || repo.serverUrl.isEmpty) return;
     final now = DateTime.now();
+    if (repo.lastSync != null &&
+        now.difference(repo.lastSync!) < const Duration(minutes: 5)) {
+      return;
+    }
     if (_lastAttempt != null &&
         now.difference(_lastAttempt!) < const Duration(minutes: 1)) {
       return;
@@ -495,9 +499,7 @@ class _ObservationPageState extends State<ObservationPage>
                             Expanded(
                               child: Text(
                                 repo.isSyncing
-                                    ? (repo.total == 0
-                                          ? '正在核对比赛清单…'
-                                          : '正在同步 ${repo.completed}/${repo.total}')
+                                    ? repo.syncStatus
                                     : repo.lastError != null
                                     ? '更新未完成 · 查看原因'
                                     : '本地已缓存 ${repo.matches.length} 场',
@@ -900,18 +902,13 @@ class _ObservationPageState extends State<ObservationPage>
         const SizedBox(height: 16),
         if (repo.isSyncing) ...[
           LinearProgressIndicator(
-            value: repo.logoProgress != null || repo.total == 0
-                ? null
-                : repo.completed / repo.total,
+            value: repo.total == 0 ? null : repo.completed / repo.total,
           ),
           const SizedBox(height: 8),
-          Text(
-            repo.logoProgress ??
-                (repo.total == 0
-                    ? '正在核对比赛清单…'
-                    : '已校验 ${repo.completed} / ${repo.total} 场变更'),
-          ),
+          Text(repo.syncStatus),
         ],
+        if (!repo.isSyncing && repo.logoProgress != null)
+          Text(repo.logoProgress!, style: const TextStyle(color: muted)),
         if (repo.lastError != null)
           Text(repo.lastError!, style: const TextStyle(color: red)),
         FilledButton.icon(

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data' show BytesBuilder;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
@@ -8,6 +9,8 @@ import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
+import '../models/observation_view.dart'
+    show ObservationView, sportteryCardValues;
 import 'team_logos.dart';
 
 abstract class ObservationRepository extends ChangeNotifier {
@@ -26,6 +29,7 @@ abstract class ObservationRepository extends ChangeNotifier {
   Future<Map<String, dynamic>?> matchDetails(String id);
   Future<Uint8List?> teamLogo(String source);
   String? get logoProgress;
+  String get syncStatus => '正在下载并校验 $completed / $total 场变更';
 }
 
 /// Downloaded records are staged in SQLite and verified against the immutable
@@ -38,9 +42,13 @@ class OfflineRepository extends ObservationRepository {
   @override
   String? logoProgress;
   @override
+  String syncStatus = '';
+  String? _snapshot;
+  Future<void>? _logoTask;
+  @override
   Future<Uint8List?> teamLogo(String source) => _logos.read(serverUrl, source);
   http.Client? _activeClient;
-  Completer<void>? _cancel;
+  _SyncCancellation? _cancel;
   int _generation = 0;
   bool _closed = false;
   bool _committing = false;
@@ -147,6 +155,7 @@ class OfflineRepository extends ObservationRepository {
     final normalized = normalizeServer(input);
     if (normalized == serverUrl) return;
     cancelSync();
+    logoProgress = null;
     serverUrl = normalized;
     lastError = null;
     await _db.insert('settings', {
@@ -157,25 +166,61 @@ class OfflineRepository extends ObservationRepository {
     _notify();
   }
 
-  Future<void> _load() async {
+  Future<void> _load({
+    List<String>? changed,
+    Map<String, String>? entries,
+  }) async {
     final server = serverUrl;
     final meta = await _db.query(
       'servers',
       where: 'server = ?',
       whereArgs: [server],
     );
-    final rows = await _db.query(
-      'records',
-      columns: ['view'],
-      where: 'server = ?',
-      whereArgs: [server],
-    );
+    final views = <Map<String, dynamic>>[];
+    void addRows(List<Map<String, Object?>> rows) {
+      for (final row in rows) {
+        views.add(_object(jsonDecode(row['view'] as String)));
+      }
+    }
+
+    if (entries != null && changed != null && changed.length < matches.length) {
+      final replaced = changed.toSet();
+      views.addAll(
+        matches.where(
+          (row) =>
+              entries.containsKey(row['matchId']) &&
+              !replaced.contains(row['matchId']),
+        ),
+      );
+      for (var start = 0; start < changed.length; start += 200) {
+        final ids = changed.skip(start).take(200).toList();
+        final slots = List.filled(ids.length, '?').join(',');
+        addRows(
+          await _db.query(
+            'records',
+            columns: ['view'],
+            where: 'server=? AND id IN ($slots)',
+            whereArgs: [server, ...ids],
+          ),
+        );
+      }
+    } else {
+      addRows(
+        await _db.query(
+          'records',
+          columns: ['view'],
+          where: 'server=?',
+          whereArgs: [server],
+        ),
+      );
+    }
     if (server != serverUrl || _closed) return;
+    _snapshot = meta.isEmpty ? null : meta.single['snapshot'] as String;
     lastSync = meta.isEmpty
         ? null
         : DateTime.tryParse(meta.single['synced'] as String);
     modelVersion = meta.isEmpty ? null : meta.single['model'] as String;
-    matches = rows.map((r) => _object(jsonDecode(r['view'] as String))).toList()
+    matches = views
       ..sort(
         (a, b) => '${a['matchTime'] ?? ''}|${a['matchId']}'.compareTo(
           '${b['matchTime'] ?? ''}|${b['matchId']}',
@@ -209,13 +254,14 @@ class OfflineRepository extends ObservationRepository {
     final server = serverUrl;
     final token = '${DateTime.now().microsecondsSinceEpoch}-$generation';
     final client = _clientFactory();
-    final cancel = Completer<void>();
+    final cancel = _SyncCancellation();
     _activeClient = client;
     _cancel = cancel;
     isSyncing = true;
     completed = 0;
     total = 0;
     logoProgress = null;
+    syncStatus = '正在等待后台检查比赛是否有更新…';
     lastError = null;
     _notify();
     void check() {
@@ -237,8 +283,31 @@ class OfflineRepository extends ObservationRepository {
         cancel,
         const Duration(minutes: 11),
         24 << 20,
+        knownSnapshot: _snapshot,
       );
       check();
+      if (manifest['unchanged'] == true) {
+        if (_snapshot == null ||
+            manifest['schema'] != 1 ||
+            manifest['snapshot'] != _snapshot ||
+            manifest['modelVersion'] != modelVersion ||
+            manifest['total'] != matches.length) {
+          throw const FormatException('后台返回的快照与本地缓存不一致');
+        }
+        final now = DateTime.now().toUtc();
+        await _db.update(
+          'servers',
+          {'synced': now.toIso8601String()},
+          where: 'server=? AND snapshot=?',
+          whereArgs: [server, _snapshot],
+        );
+        check();
+        lastSync = now;
+        committed = true;
+        return;
+      }
+      syncStatus = '正在比对手机已缓存的比赛…';
+      _notify();
       if (manifest['schema'] != 1 ||
           manifest['scheduleTimezone'] != 'Asia/Shanghai' ||
           !_hash(manifest['snapshot']) ||
@@ -293,6 +362,7 @@ class OfflineRepository extends ObservationRepository {
         });
         check();
         lastSync = now;
+        _snapshot = manifest['snapshot'] as String;
         modelVersion = manifest['modelVersion'] as String;
         committed = true;
         return;
@@ -308,13 +378,14 @@ class OfflineRepository extends ObservationRepository {
       check();
       total = changed.length;
       completed = total - needed.length;
+      syncStatus = '正在下载并校验 $completed / $total 场变更';
       _notify();
       final manifestBatch = _db.batch();
-      for (final e in entries.entries) {
+      for (final id in changed) {
         manifestBatch.insert('manifest_entries', {
           'token': token,
-          'id': e.key,
-          'revision': e.value,
+          'id': id,
+          'revision': entries[id],
         });
       }
       await manifestBatch.commit(noResult: true);
@@ -363,13 +434,17 @@ class OfflineRepository extends ObservationRepository {
         }
         if (pending.isNotEmpty) throw const FormatException('部分比赛尚未下载完成');
         await batch.commit(noResult: true);
+        check();
         completed += ids.length;
+        syncStatus = '正在下载并校验 $completed / $total 场变更';
         _notify();
       }
       check();
       final synced = DateTime.now().toUtc().toIso8601String();
       // The final SQLite commit is indivisible. Cancellation is available while
       // downloading, but cannot report "cancelled" after that commit succeeds.
+      syncStatus = '正在保存已校验的比赛…';
+      _notify();
       _committing = true;
       await _db.transaction((txn) async {
         check();
@@ -377,17 +452,29 @@ class OfflineRepository extends ObservationRepository {
           'INSERT OR REPLACE INTO records(server,id,revision,payload,view) SELECT ?,s.id,s.revision,s.payload,s.view FROM staged s JOIN manifest_entries m ON m.id=s.id AND m.revision=s.revision WHERE s.token=? AND m.token=?',
           [server, server, token],
         );
-        await txn.rawDelete(
-          'DELETE FROM records WHERE server = ? AND NOT EXISTS (SELECT 1 FROM manifest_entries WHERE token = ? AND manifest_entries.id = records.id)',
-          [server, token],
-        );
+        final deletions = txn.batch();
+        for (final id in old.keys.where((id) => !entries.containsKey(id))) {
+          deletions.delete(
+            'records',
+            where: 'server=? AND id=?',
+            whereArgs: [server, id],
+          );
+        }
+        await deletions.commit(noResult: true);
         final actual = Sqflite.firstIntValue(
+          await txn.rawQuery('SELECT COUNT(*) FROM records WHERE server=?', [
+            server,
+          ]),
+        );
+        final verified = Sqflite.firstIntValue(
           await txn.rawQuery(
             'SELECT COUNT(*) FROM records r JOIN manifest_entries m ON r.id=m.id AND r.revision=m.revision WHERE r.server=? AND m.token=?',
             [server, token],
           ),
         );
-        if (actual != entries.length) throw const FormatException('缓存数量校验失败');
+        if (actual != entries.length || verified != changed.length) {
+          throw const FormatException('缓存数量校验失败');
+        }
         await txn.delete('staged', where: 'token=?', whereArgs: [server]);
         await txn.insert('servers', {
           'server': server,
@@ -398,11 +485,12 @@ class OfflineRepository extends ObservationRepository {
         check();
       });
       committed = true;
+      _snapshot = manifest['snapshot'] as String;
       if (changed.isEmpty && entries.length == old.length) {
         lastSync = DateTime.parse(synced);
         modelVersion = manifest['modelVersion'] as String;
       } else {
-        await _load();
+        await _load(changed: changed, entries: entries);
       }
     } on _SyncCancelled {
       if (generation == _generation) lastError = '同步已取消，原缓存已保留';
@@ -419,23 +507,8 @@ class OfflineRepository extends ObservationRepository {
             : '同步失败：$error；已保存的比赛可继续使用';
       }
     } finally {
-      _committing = false;
+      if (generation == _generation) _committing = false;
       client.close();
-      bool active() =>
-          !_closed && generation == _generation && server == serverUrl;
-      if (committed && active()) {
-        _notify();
-        try {
-          await _logos.prefetch(server, matches, active, (count, total) {
-            logoProgress = '正在缓存球队队徽  $count / $total';
-            _notify();
-          });
-        } catch (_) {
-          if (active()) lastError = '比赛已保存，部分队徽将在下次连接时补齐';
-        } finally {
-          if (active()) logoProgress = null;
-        }
-      }
       if (!_closed) {
         await _db.delete(
           'manifest_entries',
@@ -447,6 +520,28 @@ class OfflineRepository extends ObservationRepository {
         isSyncing = false;
         _activeClient = null;
         _cancel = null;
+        _notify();
+        if (committed && !_closed) {
+          _logoTask = _cacheLogos(server, generation);
+        }
+      }
+    }
+  }
+
+  Future<void> _cacheLogos(String server, int generation) async {
+    bool active() =>
+        !_closed && generation == _generation && server == serverUrl;
+    try {
+      await _logos.prefetch(server, matches, active, (done, total) {
+        if (!active()) return;
+        logoProgress = '比赛已同步 · 后台缓存队徽 $done / $total';
+        _notify();
+      });
+    } catch (_) {
+      // Missing logos remain available for on-demand loading and later retries.
+    } finally {
+      if (active() && logoProgress != null) {
+        logoProgress = null;
         _notify();
       }
     }
@@ -472,6 +567,7 @@ class OfflineRepository extends ObservationRepository {
     cancelSync();
     _closed = true;
     _logos.close();
+    await _logoTask;
     await _db.close();
     super.dispose();
   }
@@ -513,6 +609,7 @@ class OfflineRepository extends ObservationRepository {
     for (final key in ['homeRecent', 'awayRecent', 'headToHead']) {
       result[key] = _pick(source[key], ['sample', 'draws']);
     }
+    result['secondaryEnhanced'] = ObservationView(source).secondaryEnhanced;
     result['secondaryDecision'] = _pick(source['secondaryDecision'], [
       'version',
       'threshold',
@@ -529,6 +626,11 @@ class OfflineRepository extends ObservationRepository {
       'underWater',
     ]);
     final analysis = _map(source['frontendAnalysis']);
+    final card = sportteryCardValues(source);
+    result['sportteryCard'] = {
+      'odds': card.odds,
+      'simulatedShares': card.simulatedShares,
+    };
     result['frontendAnalysis'] = {
       ..._pick(analysis, [
         'winProbability',
@@ -595,21 +697,25 @@ class OfflineRepository extends ObservationRepository {
     String server,
     String path,
     Map<String, dynamic> body,
-    Completer<void> cancel,
+    _SyncCancellation cancel,
     Duration timeout,
-    int maxBytes,
-  ) async {
+    int maxBytes, {
+    String? knownSnapshot,
+  }) async {
     Future<Map<String, dynamic>> request() async {
       final message = http.Request('POST', Uri.parse('$server$path'))
         ..headers['Content-Type'] = 'application/json'
         ..body = jsonEncode(body);
+      if (knownSnapshot != null) {
+        message.headers['X-Mobile-Snapshot'] = knownSnapshot;
+      }
       final response = await client.send(message);
-      final bytes = <int>[];
+      final bytes = BytesBuilder(copy: false);
       await for (final chunk in response.stream) {
         if (bytes.length + chunk.length > maxBytes) {
           throw const FormatException('单批数据过大，原缓存已保留');
         }
-        bytes.addAll(chunk);
+        bytes.add(chunk);
       }
       if (response.statusCode == 410 || response.statusCode == 409) {
         throw const FormatException('后台快照已更新，请再次点击同步；原缓存已保留');
@@ -617,15 +723,35 @@ class OfflineRepository extends ObservationRepository {
       if (response.statusCode != 200) {
         throw FormatException('后台返回 ${response.statusCode}，请确认地址是支持离线同步的新后台');
       }
-      return _object(jsonDecode(utf8.decode(bytes)));
+      return _object(jsonDecode(utf8.decode(bytes.takeBytes())));
     }
 
-    return Future.any([
-      request().timeout(timeout),
-      cancel.future.then<Map<String, dynamic>>(
-        (_) => throw const _SyncCancelled(),
-      ),
-    ]);
+    return cancel.waitFor(request().timeout(timeout));
+  }
+}
+
+// Only the current request needs a cancellation listener. Keeping a single
+// unresolved Future for every batch can retain earlier decoded responses.
+class _SyncCancellation {
+  bool isCompleted = false;
+  Completer<Never>? _pending;
+
+  Future<T> waitFor<T>(Future<T> request) async {
+    final pending = Completer<Never>();
+    _pending = pending;
+    try {
+      final response = Future.any<T>([request, pending.future]);
+      if (isCompleted) pending.completeError(const _SyncCancelled());
+      return await response;
+    } finally {
+      _pending = null;
+    }
+  }
+
+  void complete() {
+    if (isCompleted) return;
+    isCompleted = true;
+    _pending?.completeError(const _SyncCancelled());
   }
 }
 

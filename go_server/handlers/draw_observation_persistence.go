@@ -22,7 +22,7 @@ import (
 
 // Results have no TTL. Source revisions, calculation version and explicit
 // refresh control regeneration; application restarts do not discard them.
-const drawObservationResultVersion = "v10-weighted-feature-inputs"
+const drawObservationResultVersion = "v12-asian-water-heat"
 
 type drawObservationResultStore interface {
 	get(context.Context, string) ([]byte, error)

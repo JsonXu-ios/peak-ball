@@ -181,25 +181,25 @@ func buildWarningSignals(matches []statisticsMatch, histories, pankous, odds map
 		pankouRow := pankous[match.ID]
 		oddsRow := odds[match.ID]
 		probabilities := statisticsProbabilities(oddsRow)
-		ahFirst, ahLine, hasAH := statisticsPankouLinePair(pankouRow, "bet365_asia", "asia_data")
+		_, ahLine, hasAH := statisticsPankouLinePair(pankouRow, "bet365_asia", "asia_data")
 		homeWater, awayWater, hasAsianWater := statisticsAsianWater(pankouRow)
 		overWater, underWater, hasDxqWater := pickDxqWater(pankouRow)
 		avgOdds := pickAvgOdds(oddsRow)
 		actual := statisticsActualOutcome(match)
 
 		// 15a 让球热度过热：过热方(>65)按赢盘结算，命中=过热方没赢盘（警示正确）。
-		if hasAH && len(probabilities) == 3 {
-			if homeCovered, valid := statisticsAsianCorrect(match, ahLine); valid {
-				homeHeat := statisticsAsianHeat(probabilities[0], probabilities[2], ahFirst, ahLine)
+		if quote, ok := statisticsAsianHeat(probabilities, pankouRow); ok {
+			if homeCovered, valid := statisticsAsianCorrect(match, quote.line); valid {
+				homeHeat := quote.home
 				hotHome := homeHeat > 65
 				hotGuest := (100 - homeHeat) > 65
 				if hotHome || hotGuest {
 					detail := statisticsBaseDetail(match)
 					heat := homeHeat
-					fadeOdds := awayWater
+					fadeOdds := quote.awayPrice
 					if hotGuest {
 						heat = 100 - homeHeat
-						fadeOdds = homeWater
+						fadeOdds = quote.homePrice
 					}
 					detail.Value = statisticsRound2(heat)
 					if hotHome {
@@ -210,9 +210,6 @@ func buildWarningSignals(matches []statisticsMatch, histories, pankous, odds map
 						detail.Hit = homeCovered
 					}
 					detail.Result = statisticsCoverLabel(homeCovered)
-					if !hasAsianWater {
-						fadeOdds = 0
-					}
 					add("让球热度过热·反过热方赢盘", detail, fadeOdds)
 				}
 			}

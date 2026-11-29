@@ -361,7 +361,7 @@ func drawStudyProfitInputs(odds models.OddsMoney, simulation *matchRoiSimulation
 	if simulation != nil {
 		for _, market := range simulation.Markets {
 			source := baseSource
-			if market.Key == "sportterySim" {
+			if market.Key == "sportterySim" || market.Key == "sporttery" && market.Simulated {
 				source = "localSanhu"
 			} else if market.Key == "sporttery" {
 				if _, available := sportterySpfDistribution(trade); available {
@@ -531,12 +531,14 @@ type drawStudyAsianHeatInputs struct {
 	Source   string
 }
 
-// Keep the research export and observation score on the same strict inputs.
-// The shared frontend may fall back to zero or an opening line when a current
-// quote is absent; those fallback values are not observed current handicaps.
 func drawStudyStrictAsianHeat(odds models.OddsMoney, pankou models.PankouMoney) drawStudyAsianHeatInputs {
-	result := drawStudyAsianHeatInputs{}
 	avg, _, _ := resolveAverageOdds(odds)
+	return asianHeatFromMarket(avg, pankou)
+}
+
+// Use both current water prices from the same quote as the opening and current lines.
+func asianHeatFromMarket(avg []float64, pankou models.PankouMoney) drawStudyAsianHeatInputs {
+	result := drawStudyAsianHeatInputs{}
 	source := drawStudyAsianSource(pankou)
 	if source.opening != nil {
 		result.Opening = drawLine(*source.opening, false)
@@ -544,12 +546,23 @@ func drawStudyStrictAsianHeat(odds models.OddsMoney, pankou models.PankouMoney) 
 	if source.latest != nil {
 		result.Latest = drawLine(*source.latest, false)
 	}
-	if drawObservationValidPrices(avg) && result.Opening != nil && result.Latest != nil {
-		probabilities := probabilitiesFromOdds(avg)
-		home, _ := pressurePair(probabilities[0], probabilities[2], *result.Opening, *result.Latest)
-		home = round2(home)
-		result.HomeHeat, result.Source = &home, fmt.Sprintf("%s (pankou ID %s)", source.company, source.companyID)
+	if !drawObservationValidPrices(avg) || result.Opening == nil || result.Latest == nil ||
+		len(source.latestOdds) < 2 || source.latestOdds[0] == nil || source.latestOdds[1] == nil {
+		return result
 	}
+	homeWater, awayWater := drawNumeric(*source.latestOdds[0]), drawNumeric(*source.latestOdds[1])
+	if homeWater == nil || awayWater == nil || *homeWater <= 0 || *awayWater <= 0 {
+		return result
+	}
+	probs := probabilitiesFromOdds(avg)
+	if probs[0]+probs[2] <= 0 {
+		return result
+	}
+	base := 100 * ((1 + *awayWater) / (2 + *homeWater + *awayWater))
+	strength := probs[0] / (probs[0] + probs[2]) * 100
+	movement := (*result.Latest - *result.Opening) / 0.25 * 1.5
+	home := round2(clamp(base+(strength-50)*1.4-*result.Latest*8-movement, 0, 100))
+	result.HomeHeat, result.Source = &home, fmt.Sprintf("%s (pankou ID %s)", source.company, source.companyID)
 	return result
 }
 
@@ -837,14 +850,14 @@ func exportDrawFeatureStudy(db *gorm.DB, now time.Time, includeUpcoming bool) (D
 			data.Audit["archivedMatches"] = len(finished)
 		}
 		data.Audit["historyDocumentsRead"], data.Audit["historyPoolUniqueMatches"] = len(historyRows), len(historyPool)
-		data.Audit["featureDefinitions"] = map[string]string{"sportteryDiff": "William - Sporttery; order home/draw/away", "averageDiff": "William - market average", "literalSportteryAverageDiff": "Sporttery - average = averageDiff - sportteryDiff (or directly from raw prices)", "homeHeat": "UI pressurePair: de-vig average probabilities and actual opening/latest Asian handicap; unavailable inputs excluded", "outcomes": "0=home, 1=draw, 2=away; regulation time only"}
+		data.Audit["featureDefinitions"] = map[string]string{"sportteryDiff": "William - Sporttery; order home/draw/away", "averageDiff": "William - market average", "literalSportteryAverageDiff": "Sporttery - average = averageDiff - sportteryDiff (or directly from raw prices)", "homeHeat": "Current Asian water pair normalized by inverse decimal prices, adjusted for average 1X2 strength, current handicap and movement from opening on the same quote; missing inputs excluded", "outcomes": "0=home, 1=draw, 2=away; regulation time only"}
 		data.Audit["profitDefinitions"] = map[string]string{
 			"source":              "Exact shared buildDrawObservationFrontend calculation; only markets displayed by drawProfitMarkets (official sporttery plus simulated result markets, excluding sportteryRqspf/sportteryRqspfSim). No target scores enter any exported profit input.",
 			"amount":              "bookmakerProfit = fixed totalStake (50,000,000) - totalStake * retailShare/100 * odds, rounded as the frontend; positive=bookmaker profit. Require market.oddsAvailable, outcome.odds>0 and outcome.available. Unavailable numeric zeros are not observations.",
 			"roi":                 "bookmakerRoi = 100*bookmakerProfit/totalStake, same fixed base; amount and ROI are redundant features, not independent evidence. Simulated page rate uses bookmakerRoi.",
 			"officialRate":        "Official page rate is source jyykSpf hy/dy/ay, not bookmakerRoi. Require priced outcome, officialProfitRate pointer AND profitInputs.officialProfitRatePresence for the corresponding home/draw/away field. The shared frontend can populate a zero pointer when raw fields are absent; presence flags distinguish these.",
 			"distributionSources": "Per market key: jyykSpf=stored official SPF support percentages, tzbl=stored official betting-ratio support percentages, localSanhu=existing local weighted retail psychology. Official sporttery key alone does not prove its amount distribution is official.",
-			"simulation":          "sportterySim is a separate local comparison using average prices, 0.88 return and localSanhu; sporttery with simulated=true is the frontend fallback and can use stored official support if present. Treat these keys as distinct strata.",
+			"simulation":          "sportterySim is a separate local comparison using official sporttery prices and localSanhu; sporttery with simulated=true has no official prices and cannot settle profit. Treat these keys as distinct strata.",
 		}
 		data.Audit["historyDefinitions"] = map[string]string{
 			"source": "Same history_moneys columns consumed by the observation frontend (league_stat and split against/recent JSON). Simulation uses normalized against summary and first five recent array slots with a complete goal pair, without kickoff truncation. Original calculation is preserved, not silently repaired for this study.",

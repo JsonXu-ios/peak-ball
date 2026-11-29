@@ -10,11 +10,53 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"go_server/database"
 )
+
+func TestMobileSyncBuildSurvivesFirstPhoneDisconnect(t *testing.T) {
+	store := newMobileSyncStore(t.TempDir())
+	store.source = func(context.Context) (string, error) { return "source", nil }
+	started, release := make(chan struct{}), make(chan struct{})
+	store.export = func(ctx context.Context, _ mobileSyncReuse, emit func(string, []byte) error) (string, error) {
+		close(started)
+		<-release
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return "model", emit("1", []byte(`{"matchId":"1"}`))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, err := store.manifest(ctx); done <- err }()
+	<-started
+	cancel()
+	err := <-done
+	close(release)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("first phone: %v", err)
+	}
+	m, err := store.manifest(context.Background())
+	if err != nil || m.Total != 1 {
+		t.Fatalf("next phone: %+v %v", m, err)
+	}
+}
+
+func TestMobileSyncReusesFrontendInputsWithoutChangingResults(t *testing.T) {
+	m, h, o, p := drawObservationDisplayFixture()
+	want := drawObservationModelFrontend(m, h, o, p)
+	now := time.Now()
+	h.UpdatedAt, h.CapturedAt = now, &now
+	h.LeagueSummary = []byte(`{"other":123}`)
+	o.UpdatedAt, p.UpdatedAt = now, now
+	if got := mobileSyncFrontend(m, h, o, p); !reflect.DeepEqual(want, got) {
+		t.Fatal("mobile enrichment differs from the regular query projection")
+	}
+}
 
 func TestMobileSyncGzipPreservesPayload(t *testing.T) {
 	for _, encoding := range []string{"gzip", "gzip;q=0", "br, gzip;q=1.0", ""} {
@@ -86,7 +128,7 @@ func TestMobileSyncImmutableIncrementalAndFallback(t *testing.T) {
 	calls := 0
 	rows := map[string]string{"1": `{"matchId":"1","home":"甲","history":{"leagueSummary":{"home":{"all":{"rank":2,"game":12}}}}}`, "2": `{"matchId":"2","status":0}`}
 	store.source = func(context.Context) (string, error) { return source, nil }
-	store.export = func(_ context.Context, emit func(string, []byte) error) (string, error) {
+	store.export = func(_ context.Context, _ mobileSyncReuse, emit func(string, []byte) error) (string, error) {
 		calls++
 		for id, payload := range rows {
 			if err := emit(id, []byte(payload)); err != nil {
@@ -133,7 +175,7 @@ func TestMobileSyncImmutableIncrementalAndFallback(t *testing.T) {
 	}
 	// Failed rebuild neither publishes partial files nor destroys the last cache.
 	source = "source3"
-	store.export = func(_ context.Context, emit func(string, []byte) error) (string, error) {
+	store.export = func(_ context.Context, _ mobileSyncReuse, emit func(string, []byte) error) (string, error) {
 		_ = emit("1", []byte(`{"matchId":"1"}`))
 		return "", errors.New("database interrupted")
 	}
@@ -145,16 +187,62 @@ func TestMobileSyncImmutableIncrementalAndFallback(t *testing.T) {
 	}
 	files, _ := os.ReadDir(store.root)
 	for _, file := range files {
-		if !mobileSyncValidHash(file.Name()) {
+		if file.Name() != "sync-index.json" && !mobileSyncValidHash(file.Name()) {
 			t.Fatalf("partial generation left behind: %s", file.Name())
 		}
+	}
+}
+
+func TestMobileSyncReuseAfterRestartAndCorrection(t *testing.T) {
+	root := t.TempDir()
+	source := "first"
+	fixtures := map[string]string{"a": "1", "b": "2"}
+	calculated := 0
+	open := func() *mobileSyncStore {
+		store := newMobileSyncStore(root)
+		store.source = func(context.Context) (string, error) { return source, nil }
+		store.export = func(ctx context.Context, reuse mobileSyncReuse, emit func(string, []byte) error) (string, error) {
+			for id, input := range fixtures {
+				ok, err := reuse(id, input)
+				if err != nil {
+					return "", err
+				}
+				if ok {
+					continue
+				}
+				calculated++
+				if err := emit(id, []byte(input)); err != nil {
+					return "", err
+				}
+			}
+			return "model", nil
+		}
+		return store
+	}
+	store := open()
+	first, err := store.manifest(context.Background())
+	if err != nil || calculated != 2 {
+		t.Fatal(calculated, err)
+	}
+	store = open()
+	if _, err := store.manifest(context.Background()); err != nil || calculated != 2 {
+		t.Fatal(calculated, err)
+	}
+	source, fixtures["b"] = "second", "3"
+	second, err := store.manifest(context.Background())
+	if err != nil || calculated != 3 || second.Snapshot == first.Snapshot {
+		t.Fatal(calculated, err)
+	}
+	rows, err := store.batch(second.Snapshot, []string{"a", "b"})
+	if err != nil || rows[0].Payload != "1" || rows[1].Payload != "3" {
+		t.Fatal(rows, err)
 	}
 }
 
 func TestMobileSyncSnapshotValidation(t *testing.T) {
 	store := newMobileSyncStore(t.TempDir())
 	store.source = func(context.Context) (string, error) { return "1", nil }
-	store.export = func(_ context.Context, emit func(string, []byte) error) (string, error) {
+	store.export = func(_ context.Context, _ mobileSyncReuse, emit func(string, []byte) error) (string, error) {
 		return "v1", emit("../fixture", []byte(`{"matchId":"../fixture"}`))
 	}
 	manifest, err := store.manifest(context.Background())
@@ -188,6 +276,7 @@ func TestMobileSyncReadOnlyExportIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := newMobileSyncStore(t.TempDir())
+	coldStart := time.Now()
 	manifest, err := store.manifest(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -195,6 +284,7 @@ func TestMobileSyncReadOnlyExportIntegration(t *testing.T) {
 	if manifest.Total == 0 {
 		t.Fatal("no main-table matches exported")
 	}
+	t.Logf("initial manifest: %v", time.Since(coldStart))
 	if measure := os.Getenv("MOBILE_SYNC_MEASURE_SCRIPT"); measure != "" {
 		output, err := exec.CommandContext(context.Background(), "python", measure, filepath.Join(store.root, manifest.Snapshot)).CombinedOutput()
 		if err != nil {
@@ -229,6 +319,36 @@ func TestMobileSyncReadOnlyExportIntegration(t *testing.T) {
 	}
 	if !hasNovember || !hasPending || !hasNonSporttery {
 		t.Fatalf("not whole library: November=%v pending=%v non-JC=%v", hasNovember, hasPending, hasNonSporttery)
+	}
+	if os.Getenv("MOBILE_SYNC_CHECK_INCREMENTAL") == "1" {
+		// Invalidate one entry in this isolated test cache, never the source database.
+		store.index.Source = ""
+		delete(store.index.Inputs, manifest.Entries[0].MatchID)
+		reused := 0
+		store.export = func(ctx context.Context, reuse mobileSyncReuse, emit func(string, []byte) error) (string, error) {
+			return mobileSyncExport(ctx, func(id, input string) (bool, error) {
+				ok, err := reuse(id, input)
+				if ok {
+					reused++
+				}
+				return ok, err
+			}, emit)
+		}
+		start := time.Now()
+		incremental, err := store.manifest(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("incremental manifest: %v, reused=%d, recalculated=%d", time.Since(start), reused, incremental.Total-reused)
+		if reused == 0 || reused == incremental.Total {
+			t.Fatal("expected both reused and regenerated matches")
+		}
+		reopened := newMobileSyncStore(store.root)
+		start = time.Now()
+		if _, err := reopened.manifest(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("next check after reopening: %v", time.Since(start))
 	}
 	t.Logf("verified %d complete offline payloads; model=%s snapshot=%s", manifest.Total, manifest.ModelVersion, manifest.Snapshot)
 }

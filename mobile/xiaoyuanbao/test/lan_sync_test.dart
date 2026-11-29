@@ -25,6 +25,7 @@ void main() {
             .map((r) => r['homeLogo'])
             .whereType<String>()
             .firstWhere((s) => s.isNotEmpty);
+        expect(await repo.teamLogo(logoSource), isNotEmpty);
         await repo.close();
         final db = await databaseFactoryFfi.openDatabase(path);
         final totals = await db.rawQuery(

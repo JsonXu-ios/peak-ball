@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import '../models/observation_view.dart';
 
+part 'profit_tree.dart';
+
 const _ink = Color(0xFF142B4B);
 const _muted = Color(0xFF697B92);
 
@@ -71,7 +73,7 @@ class _ObservationDetailsState extends State<ObservationDetails> {
     ),
   );
 
-  Widget _table(List<List<String>> rows, {bool signed = false}) => Table(
+  Widget _table(List<List<String>> rows) => Table(
     defaultVerticalAlignment: TableCellVerticalAlignment.middle,
     columnWidths: const {0: FlexColumnWidth(1.15)},
     children: rows
@@ -86,21 +88,7 @@ class _ObservationDetailsState extends State<ObservationDetails> {
               ),
             ),
             children: entry.value.asMap().entries.map((cell) {
-              final tone =
-                  signed &&
-                      entry.key > 1 &&
-                      cell.key > 0 &&
-                      cell.value.startsWith('+')
-                  ? const Color(0xFFC64250)
-                  : signed &&
-                        entry.key > 1 &&
-                        cell.key > 0 &&
-                        (cell.value.startsWith('−') ||
-                            cell.value.startsWith('-'))
-                  ? const Color(0xFF168263)
-                  : cell.key == 0 || entry.key == 0
-                  ? _muted
-                  : _ink;
+              final tone = cell.key == 0 || entry.key == 0 ? _muted : _ink;
               return Padding(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 3,
@@ -109,6 +97,7 @@ class _ObservationDetailsState extends State<ObservationDetails> {
                 child: Text(
                   cell.value,
                   textAlign: cell.key == 0 ? TextAlign.left : TextAlign.center,
+
                   style: TextStyle(
                     fontSize: 13,
                     color: tone,
@@ -129,20 +118,25 @@ class _ObservationDetailsState extends State<ObservationDetails> {
     final row = widget.row, view = ObservationView(row);
     return [
       _note('仅使用该场开赛前已完赛的战绩；日期按北京时间显示。'),
-      _block('联赛排名与赛程', [
-        _table([
-          ['球队', '总榜排名', '已赛', '积分'],
-          for (final home in [true, false])
-            [
-              home ? '主队' : '客队',
-              text(view.standing(home)['rank']),
-              text(view.standing(home)['game']),
-              text(view.standingPoints(home)),
-            ],
-        ]),
-        const SizedBox(height: 10),
-        _note('取本场保存的联赛总榜。缺少榜单数据时显示「—」。'),
-      ]),
+      _block(
+        view.cupStanding(true).isNotEmpty || view.cupStanding(false).isNotEmpty
+            ? '杯赛积分与赛程'
+            : '联赛排名与赛程',
+        [
+          _table([
+            ['球队', '排名', '已赛', '积分'],
+            for (final home in [true, false])
+              [
+                home ? '主队' : '客队',
+                text(view.standing(home)['rank']),
+                text(view.standing(home)['game']),
+                text(view.standingPoints(home)),
+              ],
+          ]),
+          const SizedBox(height: 10),
+          _note('取本场保存的杯赛积分榜或联赛总榜。缺项显示「—」。'),
+        ],
+      ),
       for (final section in [
         ('homeRecent', '${text(row['home'])} · 近10场'),
         ('awayRecent', '${text(row['guest'])} · 近10场'),
@@ -449,103 +443,243 @@ class _ObservationDetailsState extends State<ObservationDetails> {
     ];
   }
 
+  /// 各市场统一按 [profitStake] 本金测算庄家盈亏。
   List<Widget> _profits() {
-    final simulation = object(
-      object(widget.row['frontendAnalysis'])['roiSimulation'],
+    final analysis = object(widget.row['frontendAnalysis']);
+    final markets = array(
+      object(analysis['roiSimulation'])['markets'],
+    ).map(object).toList();
+    Json? market(bool Function(Json m) test) => markets.where(test).firstOrNull;
+    final official = market(
+      (m) => m['key'] == 'sporttery' && m['simulated'] != true,
     );
-    final markets = array(simulation['markets']).map(object).where((market) {
-      if (market['key'] == 'sportteryRqspfSim' ||
-          market['key'] == 'sportteryRqspf' && market['simulated'] == true) {
-        return false;
-      }
-      return market['simulated'] == true ||
-          ['sporttery', 'sportteryRqspf'].contains(market['key']);
-    }).toList();
-    return [
-      _note('正数为庄家盈利，负数为亏损；金额按测算本金与支持率计算。源站支持率与模拟支持率分开显示。'),
-      if (markets.isEmpty) _note('暂无可展示的胜平负或真实竞彩让球盈亏数据。'),
-      ...markets.map((market) {
-        final outcomes = array(
-          market['bookmakerByOutcome'],
-        ).map(object).toList();
-        final hasSupport = outcomes.any(
-          (o) =>
-              (number(o['retailShare']) ?? 0) > 0 &&
-              number(o['retailShare'])! <= 100,
-        );
-        final mapped = ['home', 'draw', 'away']
-            .map(
-              (direction) =>
-                  outcomes
-                      .where((o) => o['outcome'] == direction)
-                      .firstOrNull ??
-                  <String, dynamic>{},
-            )
-            .toList();
-        bool priced(Json o) =>
-            market['oddsAvailable'] == true && (number(o['odds']) ?? 0) > 0;
-        final simulated = market['simulated'] == true;
-        final stakes = outcomes.map((o) => number(o['totalStake'])).toList();
-        final stake =
-            stakes.isNotEmpty &&
-                stakes.every((n) => n != null && n > 0 && n == stakes.first)
-            ? stakes.first
-            : number(simulation['totalStake']);
-        return _block(text(market['name'], text(market['key'])), [
-          _note(
-            '${simulated
-                ? '模拟胜平负'
-                : market['key'] == 'sportteryRqspf'
-                ? '真实竞彩让球'
-                : '真实竞彩胜平负'}${text(market['goal'], '').isNotEmpty ? ' · 让球 ${market['goal']}' : ''}\n测算本金 ${stake == null ? '—' : amount(stake).replaceFirst('+', '')}',
+    // 竞彩让球：vipc 竞彩让球支持率 × 让球指数，原样使用。
+    final sportteryHandicap = market(
+      (m) => m['key'] == 'sportteryRqspf' && m['simulated'] != true,
+    );
+    final goal = text(sportteryHandicap?['goal'], '');
+    // 让球投注热度：亚盘让球的主/客热度（与 H5「投注热度 亚盘」同一组数据），
+    // 按亚盘即时水位结算，赔率 = 1 + 水位，按赢盘全赢计（走盘/赢半不细分）。
+    final asian = object(widget.row['asianHandicap']);
+    final line = text(asian['latest'], text(analysis['yapanpankou2'], ''));
+    final heat = _waterBook(analysis['yapantouzhu'], asian);
+    final goals = object(widget.row['goalsLine']);
+    final goalsLine = text(goals['latest'], '');
+    final totalsBook = _waterBook(
+      analysis['qiushutouzhu'],
+      goals,
+      perOutcome: true,
+    );
+
+    List<_PriceQuote> prices(String label, List<double?> odds) => [
+      for (final value in odds) (label: label, value: value),
+    ];
+
+    List<double?> companyOdds(String key) {
+      final latest = _latestCompanyOdds(key);
+      final stored = _odds(
+        market((m) => m['key'] == key && m['simulated'] != true),
+      );
+      return [for (var i = 0; i < 3; i++) latest[i] ?? stored[i]];
+    }
+
+    final william = companyOdds('william'), bet365 = companyOdds('bet365');
+    final euroQuotes = <_PriceQuote>[
+      for (var i = 0; i < 3; i++)
+        if (william[i] != null)
+          (label: '威廉赔率', value: william[i])
+        else if (bet365[i] != null)
+          (label: 'Bet365赔率', value: bet365[i])
+        else
+          (label: '欧赔', value: null),
+    ];
+    final cardValues = sportteryCardValues(widget.row);
+    final officialPrices = cardValues.odds;
+    final euroPrices = [for (final quote in euroQuotes) quote.value];
+    final simulatedShares = cardValues.simulatedShares;
+    final officialBook = ProfitBook(
+      _book(official, perOutcome: true).shares,
+      officialPrices,
+      perOutcome: true,
+    );
+    final euroBook = ProfitBook(
+      ObservationView(widget.row).probabilities,
+      euroPrices,
+      perOutcome: true,
+    );
+    final handicapBook = _book(sportteryHandicap);
+    final groups = <_MarketGroup>[
+      (
+        name: '胜平负',
+        labels: ['主胜', '平局', '客胜'],
+        rows: [
+          (
+            source: '竞彩盈亏',
+            shareLabel: '竞彩支持率',
+            book: officialBook,
+            comparison: ProfitBook(
+              simulatedShares,
+              officialPrices,
+              perOutcome: true,
+            ),
+            quotes: prices('竞彩赔率', officialPrices),
           ),
-          _table([
-            [
-              '项目',
-              ...[
-                '胜',
-                '平',
-                '负',
-              ].map((s) => market['key'] == 'sportteryRqspf' ? '让$s' : s),
-            ],
-            [
-              '支持率',
-              ...mapped.map(
-                (o) =>
-                    hasSupport &&
-                        number(o['retailShare']) != null &&
-                        number(o['retailShare'])! >= 0 &&
-                        number(o['retailShare'])! <= 100
-                    ? percent(o['retailShare'])
-                    : '—',
-              ),
-            ],
-            [
-              '盈亏额',
-              ...mapped.map(
-                (o) => priced(o) && o['available'] == true
-                    ? amount(o['bookmakerProfit'])
-                    : '—',
-              ),
-            ],
-            [
-              simulated ? '测算ROI' : '源站率',
-              ...mapped.map(
-                (o) => priced(o) && (!simulated || o['available'] == true)
-                    ? percent(
-                        o[simulated ? 'bookmakerRoi' : 'officialProfitRate'],
-                        signed: true,
-                      )
-                    : '—',
-              ),
-            ],
-          ], signed: true),
-          const SizedBox(height: 10),
-          if (!simulated) _note('源站率与本地测算金额可能采用不同口径。'),
-          if (text(market['simulationNote'], '').isNotEmpty)
-            _note(text(market['simulationNote'])),
-        ]);
-      }),
+          (
+            source: '欧赔盈亏',
+            shareLabel: '隐含概率',
+            book: euroBook,
+            comparison: ProfitBook(
+              simulatedShares,
+              euroPrices,
+              perOutcome: true,
+            ),
+            quotes: euroQuotes,
+          ),
+        ],
+      ),
+      (
+        name: goal.isEmpty ? '竞彩让球' : '竞彩让球（主队 $goal）',
+        labels: ['让胜', '让平', '让负'],
+        rows: [
+          (
+            source: '让球盈亏',
+            shareLabel: '支持率',
+            book: handicapBook,
+            comparison: null,
+            quotes: prices('让球赔率', handicapBook.odds),
+          ),
+        ],
+      ),
+      (
+        name: line.isEmpty ? '亚盘' : '亚盘（$line）',
+        labels: ['主队赢盘', '客队赢盘'],
+        rows: [
+          (
+            source: '亚盘热度',
+            shareLabel: '热度',
+            book: heat,
+            comparison: null,
+            quotes: prices('亚盘赔率', heat.odds),
+          ),
+        ],
+      ),
+      (
+        name: goalsLine.isEmpty ? '大小球投注盈亏' : '大小球投注盈亏（$goalsLine）',
+        labels: ['大球全赢', '小球全赢'],
+        rows: [
+          (
+            source: '大小球盈亏',
+            shareLabel: '投注热度',
+            book: totalsBook,
+            comparison: null,
+            quotes: prices('大小球赔率', totalsBook.odds),
+          ),
+        ],
+      ),
+    ];
+    return [_ProfitTree(groups: groups)];
+  }
+
+  ProfitBook _waterBook(dynamic rawHeat, Json line, {bool perOutcome = false}) {
+    final heat = array(rawHeat);
+    final water = array(line['latestOdds']);
+    double? priceAt(int i) {
+      final value = i < water.length ? number(water[i]) : null;
+      return value != null && value > 0 ? 1 + value : null;
+    }
+
+    return ProfitBook(
+      [for (var i = 0; i < 2; i++) i < heat.length ? number(heat[i]) : null],
+      [priceAt(0), priceAt(1)],
+      perOutcome: perOutcome,
+    );
+  }
+
+  List<double?> _latestCompanyOdds(String key) {
+    final quote = array(
+      widget.row['companyQuotes'],
+    ).map(object).where((q) => q['key'] == key).firstOrNull;
+    final latest = array(object(quote?['euroOdds'])['latest']);
+    return [
+      for (var i = 0; i < 3; i++)
+        i < latest.length && (number(latest[i]) ?? 0) > 1
+            ? number(latest[i])
+            : null,
     ];
   }
+
+  List<double?> _odds(Json? market) {
+    final outcomes = array(market?['bookmakerByOutcome']).map(object);
+    return [
+      for (final direction in ['home', 'draw', 'away'])
+        () {
+          final o = outcomes
+              .where((o) => o['outcome'] == direction)
+              .firstOrNull;
+          final n = number(o?['odds']);
+          return market?['oddsAvailable'] == true && n != null && n > 1
+              ? n
+              : null;
+        }(),
+    ];
+  }
+
+  ProfitBook _book(Json? market, {bool perOutcome = false}) {
+    final outcomes = array(market?['bookmakerByOutcome']).map(object);
+    return ProfitBook(
+      [
+        for (final direction in ['home', 'draw', 'away'])
+          number(
+            outcomes
+                .where((o) => o['outcome'] == direction)
+                .firstOrNull?['retailShare'],
+          ),
+      ],
+      _odds(market),
+      perOutcome: perOutcome,
+    );
+  }
+}
+
+/// 测算本金：5000 万。
+const double profitStake = 50000000;
+
+/// 按 [profitStake] 计算各方向庄家盈亏。支持率和赔率原样使用（竞彩来自 vipc），
+/// 不归一、不改写；与后端 bookmakerProfit 同一公式。
+class ProfitBook {
+  ProfitBook(List<double?> rawShares, this.odds, {bool perOutcome = false})
+    : _perOutcome = perOutcome,
+      shares =
+          rawShares.length == odds.length &&
+              rawShares.any((s) => s != null && s > 0) &&
+              (perOutcome || rawShares.every(_validShare))
+          ? [for (final s in rawShares) _validShare(s) ? s : null]
+          : List.filled(odds.length, null);
+
+  static bool _validShare(double? share) =>
+      share != null && share >= 0 && share <= 100;
+  final bool _perOutcome;
+  final List<double?> shares;
+  final List<double?> odds;
+
+  bool get available =>
+      odds.isNotEmpty &&
+      shares.every((s) => s != null) &&
+      odds.every((o) => o != null && o > 1);
+
+  List<double?> get profits => List.generate(odds.length, (i) {
+    final share = shares[i], price = odds[i];
+    if (share == null ||
+        price == null ||
+        price <= 1 ||
+        (!_perOutcome && !available)) {
+      return null;
+    }
+    final profit = profitStake - profitStake * share / 100 * price;
+    // Round individually settled payouts to cents before formatting the amount.
+    return _perOutcome ? (profit * 100).roundToDouble() / 100 : profit;
+  });
+
+  List<double?> get rates =>
+      profits.map((p) => p == null ? null : p / profitStake * 100).toList();
 }

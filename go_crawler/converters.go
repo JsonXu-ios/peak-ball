@@ -136,6 +136,7 @@ func optionalString(value interface{}) string {
 // ConvertHistoryToHistoryMoney maps ALL sections from the history API response.
 // Now includes LeagueSummary which was previously missing.
 func ConvertHistoryToHistoryMoney(matchId string, dateStr string, h HistoryResponse) HistoryMoney {
+	h.LeagueSummary.CupRank = h.CupRank
 	return HistoryMoney{
 		MatchId:            matchId,
 		Date:               parseDate(dateStr),

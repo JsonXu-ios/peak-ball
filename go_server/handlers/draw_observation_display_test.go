@@ -199,12 +199,12 @@ func TestDrawObservationsCompanySportteryRawZeroStaysMissingAndSeparateFromSimul
 	}
 	simulated := false
 	for _, market := range value.analysis.RoiSimulation.Markets {
-		if market.Key == "sporttery" && market.Simulated && market.OddsAvailable {
+		if market.Key == "sporttery" && market.Simulated && !market.OddsAvailable {
 			simulated = true
 		}
 	}
 	if !simulated {
-		t.Fatal("the frontend simulation was changed instead of remaining separate from raw prices")
+		t.Fatal("simulated support must remain available without inventing a settlement price")
 	}
 }
 
@@ -314,5 +314,34 @@ func TestDrawObservationsFrontendCacheUsesOnlyPageIDsAndRetriesRefreshes(t *test
 	q.page, q.refresh = 1, true
 	if _, err := cache.read(q); err != nil || calls.Load() != 5 || fake.baseCalls.Load() != 2 {
 		t.Fatalf("refresh retained frontend values from the old generation: error=%v calls=%d", err, calls.Load())
+	}
+}
+
+func TestSimulationUsesOfficialOddsAndCupPointsWithoutRank(t *testing.T) {
+	match, history, odds, pankou := drawObservationDisplayFixture()
+	history.LeagueSummary = datatypes.JSON(`{"cupRank":[{"teamName":"甲","point":"10","game":"4"},{"teamName":"乙","point":0,"game":""}]}`)
+	match.Home, match.Guest = "甲", "乙"
+	response := buildAnalysisFromData(match, history, odds, pankou, sportteryTradeFromJSON(odds.SportteryTrade))
+	if response.HomeCup == nil || response.GuestCup == nil || *response.HomeCup.Points != 10 || *response.GuestCup.Points != 0 || *response.HomeCup.Played != 4 {
+		t.Fatal("incomplete cup points")
+	}
+	attachAnalysisWeights(&response)
+	var official, comparison *bookmakerMarketResponse
+	for i := range response.RoiSimulation.Markets {
+		m := &response.RoiSimulation.Markets[i]
+		switch m.Key {
+		case "sporttery":
+			official = m
+		case "sportterySim":
+			comparison = m
+		}
+	}
+	if official == nil || comparison == nil || official.Odds != comparison.Odds || !comparison.OddsAvailable {
+		t.Fatal("simulation must settle at the official prices")
+	}
+	for _, r := range comparison.BookmakerByOutcome {
+		if !r.Available || r.BookmakerProfit != round2(r.TotalStake-r.BetStake*r.Odds) {
+			t.Fatal("incorrect settlement")
+		}
 	}
 }

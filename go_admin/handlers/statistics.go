@@ -445,7 +445,7 @@ func buildSignalStatistics(matches []statisticsMatch, histories, pankous, odds m
 		history := histories[match.ID]
 		pankou := pankous[match.ID]
 		oddsRow := odds[match.ID]
-		ahFirstLine, ahLine, hasAH := statisticsPankouLinePair(pankou, "bet365_asia", "asia_data")
+		_, ahLine, hasAH := statisticsPankouLinePair(pankou, "bet365_asia", "asia_data")
 		ouLine, hasOU := statisticsPankouLine(pankou, "bet365_dxq", "dxq_data")
 		against, homeRecent, guestRecent := statisticsHistory(history)
 		historyDiff, historyGoals, hasHistory := statisticsHeadToHead(match, against)
@@ -456,11 +456,10 @@ func buildSignalStatistics(matches []statisticsMatch, histories, pankous, odds m
 		probabilities := statisticsProbabilities(oddsRow)
 
 		// 1a. Asian betting heat, bucketed into a single (non-overlapping) tier.
-		// Identical to the frontend pressurePair, including the line-movement term.
-		if hasAH && len(probabilities) == 3 {
-			if correct, valid := statisticsAsianCorrect(match, ahLine); valid {
-				statisticsFileAsianHeat(asianHeatHome, asianHeatGuest, match, correct,
-					statisticsAsianHeat(probabilities[0], probabilities[2], ahFirstLine, ahLine), ahLine)
+		// Use the quoted line to settle the heat signal.
+		if heat, ok := statisticsAsianHeat(probabilities, pankou); ok {
+			if correct, valid := statisticsAsianCorrect(match, heat.line); valid {
+				statisticsFileAsianHeat(asianHeatHome, asianHeatGuest, match, correct, heat.home, heat.line)
 			}
 		}
 		// 1b. Over/under betting heat, bucketed by tier × direction (判大/判小).
@@ -749,7 +748,7 @@ func buildSignalStatistics(matches []statisticsMatch, histories, pankous, odds m
 	}
 
 	signals := []gin.H{
-		statisticsDirectionalHeatPayload("asian_heat", "9. 亚盘投注热度分档（档位×主客方向）", "热度=平衡点 + (主队胜负份额-50)×1.4 - 即时盘×8 - 盘口移动×1.5，与前端 pressurePair 完全一致，并按热度朝主队/朝客队方向拆分；盘口移动项是扩散到高档的主因。命中=热度方向赢盘。", statisticsHeatTiers, []statisticsHeatDirection{
+		statisticsDirectionalHeatPayload("asian_heat", "9. 亚盘投注热度分档（档位×主客方向）", "同一公司即时主客水位去水，得到主队盘口权重。主热度=盘口权重+(欧赔主队胜负份额−50)×1.4−即时盘×8−升盘档数×1.5，每0.25球为一档。命中按热度方向赢盘计算。", statisticsHeatTiers, []statisticsHeatDirection{
 			{suffix: "home", label: "朝主队", buckets: asianHeatHome},
 			{suffix: "guest", label: "朝客队", buckets: asianHeatGuest},
 		}),
@@ -1699,24 +1698,52 @@ func statisticsProbabilities(row map[string]interface{}) []float64 {
 	return []float64{100 / avg[0] / total, 100 / avg[1] / total, 100 / avg[2] / total}
 }
 
-// statisticsAsianHeat mirrors the frontend pressurePair exactly:
-// balance + share-strength - handicap cost - line-movement cost. The 1.4 share
-// coefficient (up from the original 0.45) and the line-movement term are both
-// needed to spread the heat into the high tiers — the movement term is in fact
-// the dominant driver, since a line that has moved marks a hot side.
-func statisticsAsianHeat(home, away, firstLine, currentLine float64) float64 {
-	base := 50.0
-	if home+away > 0 {
-		base = home / (home + away) * 100
+type statisticsHeatQuote struct {
+	home, line, homePrice, awayPrice float64
+}
+
+// Keep prices and both lines on a single company quote, as in the match analysis.
+func statisticsAsianHeat(probabilities []float64, pankou map[string]interface{}) (statisticsHeatQuote, bool) {
+	var heat statisticsHeatQuote
+	if len(probabilities) != 3 {
+		return heat, false
 	}
-	balance := 50.0
-	if currentLine > 0 {
-		balance = 55
-	} else if currentLine < 0 {
-		balance = 45
+	item, _ := statisticsJSON(statisticsValue(pankou, "bet365_asia")).(map[string]interface{})
+	if statisticsText(statisticsValue(item, "companyName")) == "" &&
+		statisticsText(statisticsValue(item, "pankou")) == "" && statisticsText(statisticsValue(item, "firstPankou")) == "" &&
+		len(statisticsNumbers(statisticsValue(item, "odds"))) == 0 {
+		item = nil
+		for _, raw := range statisticsPankouRows(pankou, "asia_data") {
+			candidate, ok := raw.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if int(statisticsNumber(statisticsValue(candidate, "companyId", "company_id"))) == 8 {
+				item = candidate
+				break
+			}
+			if len(item) == 0 {
+				item = candidate
+			}
+		}
 	}
-	movement := (currentLine - firstLine) / 0.25 * 1.5
-	return statisticsClamp(balance+(base-50)*1.4-currentLine*8-movement, 0, 100)
+	first, hasFirst := statisticsLine(statisticsText(statisticsValue(item, "firstPankou", "first_pankou")))
+	line, hasLine := statisticsLine(statisticsText(statisticsValue(item, "pankou")))
+	water := statisticsNumbers(statisticsValue(item, "odds"))
+	if !hasFirst || !hasLine || math.IsNaN(first) || math.IsNaN(line) || math.IsInf(first, 0) || math.IsInf(line, 0) || len(water) < 2 || !(water[0] > 0 && water[1] > 0) ||
+		math.IsInf(water[0], 0) || math.IsInf(water[1], 0) {
+		return heat, false
+	}
+	home, away := statisticsRound2(probabilities[0]), statisticsRound2(probabilities[2])
+	if !(home+away > 0) {
+		return heat, false
+	}
+	heat.line, heat.homePrice, heat.awayPrice = line, 1+water[0], 1+water[1]
+	base := 100 * (heat.awayPrice / (heat.homePrice + heat.awayPrice))
+	strength := home / (home + away) * 100
+	movement := (line - first) / 0.25 * 1.5
+	heat.home = statisticsRound2(statisticsClamp(base+(strength-50)*1.4-line*8-movement, 0, 100))
+	return heat, true
 }
 
 func statisticsKellySportteryChoices(row map[string]interface{}) map[string]bool {

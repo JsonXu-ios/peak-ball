@@ -49,7 +49,7 @@ String amount(dynamic value) {
     return '$sign${(absolute / 100000000).toStringAsFixed(2)}亿';
   }
   if (absolute >= 10000) {
-    return '$sign${(absolute / 10000).toStringAsFixed(1)}万';
+    return '$sign${((absolute / 1000).round() / 10).toStringAsFixed(1)}万';
   }
   return '$sign${absolute.toStringAsFixed(0)}元';
 }
@@ -83,6 +83,82 @@ String kickoff(dynamic raw) {
             .add(const Duration(hours: 8))
             .toIso8601String()
             .substring(11, 16);
+}
+
+typedef SportteryCardValues = ({
+  List<double?> odds,
+  List<double?> simulatedShares,
+});
+
+SportteryCardValues sportteryCardValues(Json row) {
+  final saved = row['sportteryCard'];
+  List<double?> triple(dynamic raw) {
+    final values = array(raw);
+    return List.generate(
+      3,
+      (i) => i < values.length ? number(values[i]) : null,
+    );
+  }
+
+  if (saved is Map) {
+    return (
+      odds: triple(saved['odds']),
+      simulatedShares: triple(saved['simulatedShares']),
+    );
+  }
+  final analysis = object(row['frontendAnalysis']);
+  final markets = array(
+    object(analysis['roiSimulation'])['markets'],
+  ).map(object);
+  final official = markets
+      .where((m) => m['key'] == 'sporttery' && m['simulated'] != true)
+      .firstOrNull;
+  final simulated = markets
+      .where(
+        (m) =>
+            m['simulated'] == true &&
+            (m['key'] == 'sportterySim' || m['key'] == 'sporttery'),
+      )
+      .firstOrNull;
+  final company = array(
+    row['companyQuotes'],
+  ).map(object).where((q) => q['key'] == 'sporttery').firstOrNull;
+  final latest = triple(object(company?['euroOdds'])['latest']);
+  List<double?> outcomes(Json? market, String field, String summaryField) {
+    final summary = object(market?[summaryField]);
+    final items = array(market?['bookmakerByOutcome']).map(object);
+    return [
+      for (final direction in ['home', 'draw', 'away'])
+        number(
+          items
+                  .where((item) => item['outcome'] == direction)
+                  .firstOrNull?[field] ??
+              summary[direction],
+        ),
+    ];
+  }
+
+  final prices = outcomes(official, 'odds', 'odds');
+  final shares = outcomes(simulated, 'retailShare', 'retailDistribution');
+  final hasShares = shares.any((s) => s != null && s > 0 && s <= 100);
+  return (
+    odds: [
+      for (var i = 0; i < 3; i++)
+        if (official?['oddsAvailable'] == true && (prices[i] ?? 0) > 1)
+          prices[i]
+        else if ((latest[i] ?? 0) > 1)
+          latest[i]
+        else
+          null,
+    ],
+    simulatedShares: [
+      for (final share in shares)
+        if (share != null && share >= 0 && share <= 100 && hasShares)
+          share
+        else
+          null,
+    ],
+  );
 }
 
 class ObservationView {
@@ -245,7 +321,21 @@ class ObservationView {
         : '走盘';
   }
 
+  Json cupStanding(bool home) {
+    final h = object(row['history']);
+    final summary = object(h['leagueSummary'] ?? h['league_summary']);
+    final legacy = object(h['leagueStat'] ?? h['league_stat']);
+    final name = text(row[home ? 'home' : 'guest'], '').trim();
+    if (name.isEmpty) return {};
+    final entries = array(
+      summary['cupRank'] ?? h['cupRank'] ?? legacy['cupRank'],
+    ).map(object).where((r) => text(r['teamName'], '').trim() == name);
+    return entries.length == 1 ? entries.single : {};
+  }
+
   Json standing(bool home) {
+    final cup = cupStanding(home);
+    if (cup.isNotEmpty) return cup;
     final history = object(row['history']);
     final summary = object(
       history['leagueSummary'] ?? history['league_summary'],
@@ -265,6 +355,7 @@ class ObservationView {
       if (value != null) return value;
     }
     final history = object(row['history']);
+    if (cupStanding(home).isNotEmpty) return null;
     final rankings = object(history['rankData'] ?? history['rank_data']);
     final name = text(row[home ? 'home' : 'guest'], '');
     if (name.isEmpty) return null;
@@ -298,15 +389,13 @@ class ObservationView {
   String get secondaryLabel {
     if (!sporttery) return '非竞彩独立观察';
     final secondary = object(row['secondaryDecision']);
-    final reasons = array(
-      secondary['reasons'],
-    ).whereType<String>().where((s) => s.trim().isNotEmpty);
+    // Offline list rows store the decision and its rule metadata. The optional
+    // explanation is available in the full payload only.
     if (secondary['version'] != 'secondary-v4-h2h-required' ||
         secondary['threshold'] != .225 ||
         secondary['minimumHeadToHead'] != 1 ||
         !whole(secondary['headToHeadSample']) ||
-        !validSelectionMetadata ||
-        reasons.isEmpty && text(secondary['reason'], '').isEmpty) {
+        !validSelectionMetadata) {
       return '二次筛选待更新';
     }
     if (secondary['decision'] == 'retained') {
@@ -319,6 +408,64 @@ class ObservationView {
         : secondary['decision'] == 'not_selected'
         ? '未二次入选'
         : '二次数据不足';
+  }
+
+  bool get secondaryEnhanced {
+    if (secondaryLabel != '二次保留') return false;
+    if (row['secondaryEnhanced'] is bool) {
+      return row['secondaryEnhanced'] == true;
+    }
+    final official = array(
+      object(analysis['weightedFeatureInputs'])['officialProfitRates'],
+    );
+    if (official.length != 3 ||
+        !official.every((v) => v is num && v.isFinite)) {
+      return false;
+    }
+    final markets = array(object(analysis['roiSimulation'])['markets'])
+        .map(object)
+        .where(
+          (m) =>
+              m['simulated'] == true &&
+              m['key'] != 'sportteryRqspf' &&
+              m['key'] != 'sportteryRqspfSim',
+        );
+    final market = markets.singleOrNull;
+    if (market == null || market['oddsAvailable'] != true) return false;
+    final outcomes = array(market['bookmakerByOutcome']).map(object);
+    final simulated = <double>[];
+    for (final direction in ['home', 'draw', 'away']) {
+      final outcome = outcomes
+          .where((o) => o['outcome'] == direction)
+          .singleOrNull;
+      if (outcome == null || outcome['available'] != true) return false;
+      final odds = outcome['odds'],
+          stake = outcome['totalStake'],
+          profit = outcome['bookmakerProfit'];
+      if (odds is! num ||
+          !odds.isFinite ||
+          odds <= 0 ||
+          stake is! num ||
+          !stake.isFinite ||
+          stake <= 0 ||
+          profit is! num ||
+          !profit.isFinite) {
+        return false;
+      }
+      final rate = profit * 100 / stake;
+      if (!rate.isFinite) return false;
+      simulated.add(rate);
+    }
+    final officialRates = official.cast<num>();
+    final lowestOfficial = officialRates.reduce((a, b) => a < b ? a : b);
+    final lowestSimulated = simulated.reduce((a, b) => a < b ? a : b);
+    for (var i = 0; i < 3; i++) {
+      if (officialRates[i] <= lowestOfficial + 1e-9 &&
+          simulated[i] <= lowestSimulated + 1e-9) {
+        return false;
+      }
+    }
+    return true;
   }
 
   String get scoreLabel {

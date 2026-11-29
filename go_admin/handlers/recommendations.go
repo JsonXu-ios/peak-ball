@@ -45,6 +45,7 @@ type recommendCtx struct {
 	overWater     float64
 	underWater    float64
 	hasDxqWater   bool
+	heatQuote     statisticsHeatQuote
 	asianHeat     float64 // home side heat
 	hasAsianHeat  bool
 	goalsHeat     float64 // over side heat
@@ -89,10 +90,8 @@ func buildRecommendCtx(match statisticsMatch, historyRow, pankouRow, oddsRow map
 	ctx.homeWater, ctx.awayWater, ctx.hasAsianWater = statisticsAsianWater(pankouRow)
 	ctx.overWater, ctx.underWater, ctx.hasDxqWater = pickDxqWater(pankouRow)
 
-	if ctx.hasAsian && len(ctx.probabilities) == 3 {
-		ctx.asianHeat = statisticsAsianHeat(ctx.probabilities[0], ctx.probabilities[2], ctx.ahFirst, ctx.asianLine)
-		ctx.hasAsianHeat = true
-	}
+	ctx.heatQuote, ctx.hasAsianHeat = statisticsAsianHeat(ctx.probabilities, pankouRow)
+	ctx.asianHeat = ctx.heatQuote.home
 	if ctx.hasDxq && (ctx.hasRecentGls || ctx.hasHistory) {
 		expected := statisticsMean(ctx.recentGoals, ctx.hasRecentGls, ctx.historyGoals, ctx.hasHistory)
 		ctx.goalsHeat = statisticsClamp(50+(expected-ctx.dxqLine)*18, 0, 100)
@@ -330,16 +329,13 @@ func recommendCatalogue() []recommendCondition {
 					if pickHome != condDir.home {
 						return recommendFire{}
 					}
-					side, oddsValue, direction := ctx.match.Guest, ctx.awayWater, "away"
+					side, oddsValue, direction := ctx.match.Guest, ctx.heatQuote.awayPrice, "away"
 					if pickHome {
-						side, oddsValue, direction = ctx.match.Home, ctx.homeWater, "home"
-					}
-					if !ctx.hasAsianWater {
-						oddsValue = 0
+						side, oddsValue, direction = ctx.match.Home, ctx.heatQuote.homePrice, "home"
 					}
 					return recommendFire{
-						fires: true, settle: "cover", direction: direction, line: ctx.asianLine, oddsValue: oddsValue,
-						pick:  "买" + side + "赢盘(" + fmt.Sprintf("%.2f", ctx.asianLine) + ")",
+						fires: true, settle: "cover", direction: direction, line: ctx.heatQuote.line, oddsValue: oddsValue,
+						pick:  "买" + side + "赢盘(" + fmt.Sprintf("%.2f", ctx.heatQuote.line) + ")",
 						extra: fmt.Sprintf("热度%.1f%%", heat),
 					}
 				},
@@ -435,16 +431,13 @@ func recommendCatalogue() []recommendCondition {
 			if !hotHome && !hotGuest {
 				return recommendFire{}
 			}
-			side, oddsValue, direction := ctx.match.Guest, ctx.awayWater, "away"
+			side, oddsValue, direction := ctx.match.Guest, ctx.heatQuote.awayPrice, "away"
 			if hotGuest {
-				side, oddsValue, direction = ctx.match.Home, ctx.homeWater, "home"
-			}
-			if !ctx.hasAsianWater {
-				oddsValue = 0
+				side, oddsValue, direction = ctx.match.Home, ctx.heatQuote.homePrice, "home"
 			}
 			return recommendFire{
-				fires: true, settle: "cover", direction: direction, line: ctx.asianLine, oddsValue: oddsValue,
-				pick: "反过热：买" + side + "赢盘(" + fmt.Sprintf("%.2f", ctx.asianLine) + ")",
+				fires: true, settle: "cover", direction: direction, line: ctx.heatQuote.line, oddsValue: oddsValue,
+				pick: "反过热：买" + side + "赢盘(" + fmt.Sprintf("%.2f", ctx.heatQuote.line) + ")",
 			}
 		},
 	})

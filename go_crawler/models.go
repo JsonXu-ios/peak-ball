@@ -1,5 +1,7 @@
 package main
 
+import "encoding/json"
+
 // MatchListResponse corresponds to match_list.json
 type MatchListResponse struct {
 	Next  string `json:"next"`
@@ -71,12 +73,13 @@ type MatchModel struct {
 
 // HistoryResponse corresponds to history.json
 type HistoryResponse struct {
-	LeagueStat    LeagueStat    `json:"leagueStat"`
-	Against       Against       `json:"against"`
-	Recent        Recent        `json:"recent"`
-	Future        Future        `json:"future"`
-	LeagueSummary LeagueSummary `json:"leagueSummary"`
-	Rank          RankData      `json:"rank"`
+	CupRank       json.RawMessage `json:"cupRank"`
+	LeagueStat    LeagueStat      `json:"leagueStat"`
+	Against       Against         `json:"against"`
+	Recent        Recent          `json:"recent"`
+	Future        Future          `json:"future"`
+	LeagueSummary LeagueSummary   `json:"leagueSummary"`
+	Rank          RankData        `json:"rank"`
 }
 
 type LeagueStat struct {
@@ -154,6 +157,7 @@ type FutureMatch struct {
 }
 
 type LeagueSummary struct {
+	CupRank     json.RawMessage         `json:"cupRank,omitempty"`
 	HomeLeague  string                  `json:"homeLeague"`
 	GuestLeague string                  `json:"guestLeague"`
 	Home        LeagueSummaryDetailPack `json:"home"`

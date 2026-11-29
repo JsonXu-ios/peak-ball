@@ -1338,6 +1338,7 @@ func databaseColumnExists(tableName string, columnName string) bool {
 // 与 go_crawler 的 ConvertHistoryToHistoryMoney 保持同一列映射；
 // rank 节不在此入库，rank_data 列由 crawlRank（/rank 接口）负责。
 type crawlerHistoryResponse struct {
+	CupRank    json.RawMessage `json:"cupRank"`
 	LeagueStat json.RawMessage `json:"leagueStat"`
 	Against    struct {
 		Summary json.RawMessage `json:"summary"`
@@ -1374,6 +1375,18 @@ func upsertCrawlerHistory(matchID string, body string) error {
 		return upsertCrawlerJSON("history_moneys", "league_stat", matchID, body)
 	}
 
+	// VIPC serves cup points in history.cupRank even when /rank is empty.
+	if !crawlerJSONSectionEmpty(parsed.CupRank) {
+		var summary map[string]json.RawMessage
+		if err := json.Unmarshal(parsed.LeagueSummary, &summary); len(parsed.LeagueSummary) > 0 && err != nil {
+			return err
+		}
+		if summary == nil {
+			summary = make(map[string]json.RawMessage)
+		}
+		summary["cupRank"] = parsed.CupRank
+		parsed.LeagueSummary, _ = json.Marshal(summary)
+	}
 	sections := map[string]json.RawMessage{
 		"league_stat":          parsed.LeagueStat,
 		"against_summary":      parsed.Against.Summary,
