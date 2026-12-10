@@ -12,85 +12,79 @@ import "math"
 const (
 	// 竞彩单关返还率，与 go_server simulatedSportteryReturn 保持一致。
 	simSportteryReturn = 0.88
-	// 散户羊群放大系数，与 go_server retailHerdingGamma 保持一致。
-	simRetailHerdingGamma = 1.8
+	// 散户模拟系数，与 go_server analysis_simulation.go 保持一致（2026-11-30 按普通彩民
+	// 的下注理由调整：竞彩赔率起点、赔率变动、排名、近况积分、交锋、亚盘小权重，
+	// γ=1.8 跟风 + 20% 不跟风资金）。后台缺排名和竞彩初赔，这两项按 0 计。
+	simRetailHerdingGamma  = 1.8
+	simRetailRationalShare = 0.2
+	// 各项不设上限，初赔→即时赔隐含概率变化超过此值视为数据异常，同 go_server。
+	simRetailOddsMoveAnomaly = 20.0
 	// 盈亏测算基数，与 go_server bookmakerTotalStake 保持一致。
 	simTotalStake = 50000000.0
 )
 
 // simRetailInputs mirrors go_server retailWeightInputs.
 type simRetailInputs struct {
-	probabilities    [3]float64
-	handicapLine     float64
-	openingLine      float64
-	goalLine         float64
-	historyWinPct    float64
-	historyLosePct   float64
-	historyAvailable bool
-	recentGoalDiff   float64
-	recentAvailable  bool
-	combinedHandicap *float64
-	combinedGoals    *float64
+	probabilities        [3]float64
+	openingProbabilities *[3]float64
+	handicapLine         float64
+	historyWinPct        float64
+	historyLosePct       float64
+	historyAvailable     bool
+	homeRecentPoints     float64
+	homeRecentMatches    float64
+	guestRecentPoints    float64
+	guestRecentMatches   float64
+	homeRank, guestRank  int
 }
 
 // simRetailDistribution ports go_server simulatedRetailDistribution: implied
 // probability base shifted by 亚盘/大小球/历史/近况/均值 signals plus 羊群放大.
 func simRetailDistribution(in simRetailInputs) [3]float64 {
-	home, draw, away := in.probabilities[0], in.probabilities[1], in.probabilities[2]
-	if home <= 0 || draw <= 0 || away <= 0 {
-		return in.probabilities
+	base := in.probabilities
+	if base[0] <= 0 || base[1] <= 0 || base[2] <= 0 {
+		return base
 	}
-
-	sideShift := 0.0
-	sideShift += statisticsClamp(in.handicapLine*3, -6, 6)
-	if in.openingLine != 0 || in.handicapLine != 0 {
-		sideShift += statisticsClamp((in.handicapLine-in.openingLine)*8, -4, 4)
+	side := 0.0
+	if o := in.openingProbabilities; o != nil && o[0] > 0 && o[2] > 0 {
+		homeMove, awayMove := base[0]-o[0], base[2]-o[2]
+		if math.Abs(homeMove) <= simRetailOddsMoveAnomaly && math.Abs(awayMove) <= simRetailOddsMoveAnomaly {
+			side += (homeMove - awayMove) * 0.5
+		}
+	}
+	if in.homeRank > 0 && in.guestRank > 0 {
+		side += float64(in.guestRank-in.homeRank) * 0.3
+	}
+	if in.homeRecentMatches >= 3 && in.guestRecentMatches >= 3 {
+		side += (in.homeRecentPoints/in.homeRecentMatches - in.guestRecentPoints/in.guestRecentMatches) * 2
 	}
 	if in.historyAvailable {
-		sideShift += statisticsClamp((in.historyWinPct-in.historyLosePct)*0.06, -4, 4)
+		side += (in.historyWinPct - in.historyLosePct) * 0.04
 	}
-	if in.recentAvailable {
-		sideShift += statisticsClamp(in.recentGoalDiff*3, -4, 4)
-	}
-	if in.combinedHandicap != nil && in.handicapLine != 0 {
-		sideShift += statisticsClamp((*in.combinedHandicap-in.handicapLine)*4, -3, 3)
-	}
-	sideShift = statisticsClamp(sideShift, -12, 12)
+	side += in.handicapLine * 1.5
 
-	goalAnchor := in.goalLine
-	if in.combinedGoals != nil && goalAnchor > 0 {
-		goalAnchor = goalAnchor*0.6 + *in.combinedGoals*0.4
-	} else if in.combinedGoals != nil {
-		goalAnchor = *in.combinedGoals
+	drawShift := statisticsClamp(3-math.Abs(base[0]-base[2])*0.2, -4, 3)
+	if in.homeRank > 0 && in.guestRank > 0 && math.Abs(float64(in.homeRank-in.guestRank)) <= 3 {
+		drawShift++
 	}
-	drawShift := 0.0
-	if goalAnchor > 0 {
-		drawShift = statisticsClamp((2.5-goalAnchor)*6, -5, 5)
-	}
-
-	home += sideShift
-	away -= sideShift
-	draw += drawShift
-	sideTotal := home + away
-	if sideTotal > 0 {
+	home, draw, away := base[0]+side, base[1]+drawShift, base[2]-side
+	if sideTotal := home + away; sideTotal > 0 {
 		home -= drawShift * home / sideTotal
 		away -= drawShift * away / sideTotal
 	}
-
-	home = statisticsClamp(home, 5, 85)
-	draw = statisticsClamp(draw, 5, 85)
-	away = statisticsClamp(away, 5, 85)
-
-	home = math.Pow(home, simRetailHerdingGamma)
-	draw = math.Pow(draw, simRetailHerdingGamma)
-	away = math.Pow(away, simRetailHerdingGamma)
-
-	total := home + draw + away
-	return [3]float64{
-		statisticsRound2(home / total * 100),
-		statisticsRound2(draw / total * 100),
-		statisticsRound2(away / total * 100),
+	shifted := [3]float64{math.Max(home, 0.5), math.Max(draw, 0.5), math.Max(away, 0.5)}
+	total := 0.0
+	herded := [3]float64{}
+	for i, v := range shifted {
+		herded[i] = math.Pow(v, simRetailHerdingGamma)
+		total += herded[i]
 	}
+	baseTotal := base[0] + base[1] + base[2]
+	result := [3]float64{}
+	for i := range herded {
+		result[i] = statisticsRound2((1-simRetailRationalShare)*herded[i]/total*100 + simRetailRationalShare*base[i]/baseTotal*100)
+	}
+	return result
 }
 
 // simPoissonPMF ports go_server poissonPMF.
@@ -286,64 +280,30 @@ func statisticsSimulatedComfort(oddsRow, pankouRow, historyRow map[string]interf
 // buildSimRetailInputs assembles the 散户心理 inputs from the admin's loaded
 // tables, matching go_server analysis.go's construction of retailWeightInputs.
 func buildSimRetailInputs(oddsRow, pankouRow, historyRow map[string]interface{}, match statisticsMatch) simRetailInputs {
-	probs := statisticsProbabilities(oddsRow)
 	in := simRetailInputs{}
+	// 普通彩民看到的赔率：竞彩即时优先，否则平均欧赔，同 go_server retailBase。
+	probs := statisticsProbabilities(oddsRow)
+	if jc := statisticsSportteryOdds(statisticsValue(oddsRow, "sporttery_trade", "sportteryTrade")); len(jc) >= 3 {
+		total := 1/jc[0] + 1/jc[1] + 1/jc[2]
+		probs = []float64{100 / jc[0] / total, 100 / jc[1] / total, 100 / jc[2] / total}
+	}
 	if len(probs) >= 3 {
-		// go_server 传入的是 round2 后的隐含概率(probabilitiesFromOdds)，此处对齐口径。
 		in.probabilities = [3]float64{statisticsRound2(probs[0]), statisticsRound2(probs[1]), statisticsRound2(probs[2])}
 	}
 
-	ahFirst, ahCurrent, _ := statisticsPankouLinePair(pankouRow, "bet365_asia", "asia_data")
+	_, ahCurrent, _ := statisticsPankouLinePair(pankouRow, "bet365_asia", "asia_data")
 	in.handicapLine = ahCurrent
-	in.openingLine = ahFirst
 
 	against, homeRecentRows, guestRecentRows := statisticsHistory(historyRow)
-	historyDiff, historyGoals, hasHistory := statisticsHeadToHead(match, against)
 	winPct, losePct, hasWinLose := simHistoryWinLose(match, against)
 	in.historyWinPct = winPct
 	in.historyLosePct = losePct
 	in.historyAvailable = hasWinLose
 
-	recentDiff, hasRecent := statisticsRecentDifference(
-		statisticsRecentForm(homeRecentRows, match.Home), statisticsRecentForm(guestRecentRows, match.Guest))
-	in.recentGoalDiff = recentDiff
-	in.recentAvailable = hasRecent
-	recentGoals, hasRecentGoals := statisticsRecentGoals(homeRecentRows, guestRecentRows)
-
-	// 大小球即时盘（缺失时用 max(近期均球, 历史均球) 兜底，同 go_server）。
-	goalFirst, goalCurrent, hasGoal := statisticsPankouLinePair(pankouRow, "bet365_dxq", "dxq_data")
-	_ = goalFirst
-	if !hasGoal || goalCurrent <= 0 {
-		fallback := 0.0
-		if hasRecentGoals {
-			fallback = recentGoals
-		}
-		if hasHistory && historyGoals > fallback {
-			fallback = historyGoals
-		}
-		if fallback > 0 {
-			goalCurrent = statisticsRound2(fallback)
-		}
-	}
-	in.goalLine = goalCurrent
-
-	// combinedHandicap = (历史净胜球期望 + 近期净胜球期望)/2，go_server 恒有值（缺项按0）。
-	histDiffOrZero := 0.0
-	if hasHistory {
-		histDiffOrZero = historyDiff
-	}
-	recentDiffOrZero := 0.0
-	if hasRecent {
-		recentDiffOrZero = recentDiff
-	}
-	combinedHandicap := statisticsRound2((histDiffOrZero + recentDiffOrZero) / 2)
-	in.combinedHandicap = &combinedHandicap
-
-	// combinedGoals = 历史均球(0.3) 与 近期均球(0.7) 的加权，两者皆缺时为 nil。
-	if in.combinedGoals = simWeightedGoals(historyGoals, hasHistory, recentGoals, hasRecentGoals); in.combinedGoals != nil {
-		rounded := statisticsRound2(*in.combinedGoals)
-		in.combinedGoals = &rounded
-	}
+	homeForm := statisticsRecentForm(homeRecentRows, match.Home)
+	guestForm := statisticsRecentForm(guestRecentRows, match.Guest)
+	in.homeRecentPoints, in.homeRecentMatches = homeForm.Points, homeForm.Matches
+	in.guestRecentPoints, in.guestRecentMatches = guestForm.Points, guestForm.Matches
 	return in
 }
 

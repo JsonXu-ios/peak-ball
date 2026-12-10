@@ -1,16 +1,28 @@
 package handlers
 
 import (
+	"encoding/json"
+	"fmt"
 	"math"
+	"regexp"
+	"strconv"
+
+	"go_server/models"
 )
 
-// 散户羊群放大系数：真实彩民对热门的集中度是凸性的（热门越强，跟风越不成比例，
-// 1.77 级热门可吸走 70%+ 资金），用幂变换 p^γ 模拟。γ=1 表示不放大。
-// 用"竞彩模拟对比 vs 官方支持率"的批量差值回归校准时，只需调这一个值。
-const retailHerdingGamma = 1.8
+// 加权散户心理（2026-11-30 按「普通彩民为什么买这一边」调整，保留原结构：
+// 百分点偏移 → 截断 → p^γ 跟风放大），回退见 git 历史。
+const (
+	// 跟风放大系数（原值）：热门越明显，跟风越不成比例。
+	retailHerdingGamma = 1.8
+	// 不跟风的人占比：按赔率理性下注、博冷、对冲的资金。最终分布 =
+	// (1-r)×跟风分布 + r×赔率起点。让大热门饱和、冷门保留下限。
+	retailRationalShare = 0.2
+	// 各项不设上限，改为数据检查：初赔→即时赔的隐含概率变化超过此值视为数据异常，
+	// 赔率变动一项不计；排名只在两队同属一个联赛积分榜时计入（见 retailComparableRanks）。
+	retailOddsMoveAnomaly = 20.0
+)
 
-// simulatedHotColdIndexes 本地模拟冷热指数（约 -10 ~ +10，正值=资金变热，负值=遇冷）。
-// 依据：欧赔初盘到即时盘的降赔幅度（降赔=真金白银进场），叠加亚盘主客投注热度偏移。
 func simulatedHotColdIndexes(response *analysisMatchResponse) ([3]float64, bool) {
 	current := response.averageOdds
 	first := response.averageFirstOdds
@@ -54,17 +66,17 @@ func simulatedHotColdIndexes(response *analysisMatchResponse) ([3]float64, bool)
 //      大小球盘口与球数均值决定平局权重（低于2.5中轴 → 平局加权）。
 
 type retailWeightInputs struct {
-	probabilities    [3]float64 // 隐含概率（百分比）
-	handicapLine     float64    // 亚盘即时盘（主让为正）
-	openingLine      float64    // 亚盘初盘
-	goalLine         float64    // 大小球即时盘
-	historyWinPct    float64
-	historyLosePct   float64
-	historyAvailable bool
-	recentGoalDiff   float64 // 主客近5场场均净胜球差
-	recentAvailable  bool
-	combinedHandicap *float64 // 期望让球综合均值
-	combinedGoals    *float64 // 球数综合均值
+	probabilities        [3]float64  // 起点：竞彩即时赔率换算（非竞彩用平均欧赔），百分比
+	openingProbabilities *[3]float64 // 同口径初赔换算，用于「赔率变动」
+	handicapLine         float64     // 亚盘即时盘（主让为正）
+	historyWinPct        float64
+	historyLosePct       float64
+	historyAvailable     bool
+	homeRecentPoints     float64 // 主队近 5 场积分（胜3平1负0）
+	homeRecentMatches    float64
+	guestRecentPoints    float64
+	guestRecentMatches   float64
+	homeRank, guestRank  int // 联赛排名，0 = 未知
 }
 
 func simulatedRetailDistribution(in retailWeightInputs) [3]float64 {
@@ -72,66 +84,143 @@ func simulatedRetailDistribution(in retailWeightInputs) [3]float64 {
 	if home <= 0 || draw <= 0 || away <= 0 {
 		return in.probabilities
 	}
+	return simulatedRetailSteps(in).result
+}
 
-	sideShift := 0.0 // 正值偏向主队（百分点）
-	// 1. 亚盘深度
-	sideShift += clamp(in.handicapLine*3, -6, 6)
-	// 2. 升降盘
-	if in.openingLine != 0 || in.handicapLine != 0 {
-		sideShift += clamp((in.handicapLine-in.openingLine)*8, -4, 4)
+// retailSteps 记录每一步，便于逐场解释。
+type retailSteps struct {
+	// 赔率变动、排名、近况、交锋、亚盘深度（百分点，正 = 推向主队）
+	factors   [5]float64
+	side      float64
+	drawShift float64
+	shifted   [3]float64 // 偏移并截断后
+	herded    [3]float64 // 跟风放大后
+	result    [3]float64 // 混入不跟风资金后
+}
+
+func simulatedRetailSteps(in retailWeightInputs) retailSteps {
+	base := in.probabilities
+	var st retailSteps
+	// 1. 赔率变动：普通人看到某方降赔 = 有钱进去，跟着买（看的是竞彩初赔 → 即时赔）。
+	if o := in.openingProbabilities; o != nil && o[0] > 0 && o[2] > 0 {
+		homeMove, awayMove := base[0]-o[0], base[2]-o[2]
+		if math.Abs(homeMove) <= retailOddsMoveAnomaly && math.Abs(awayMove) <= retailOddsMoveAnomaly {
+			st.factors[0] = (homeMove - awayMove) * 0.5
+		}
 	}
-	// 3. 历史交锋
+	// 2. 排名 / 名气：积分榜靠前的一方更让人放心（调用方只在同一联赛积分榜时传入排名）。
+	if in.homeRank > 0 && in.guestRank > 0 {
+		st.factors[1] = float64(in.guestRank-in.homeRank) * 0.3
+	}
+	// 3. 近况：普通人记得的是「近 5 场几胜几平」，用场均积分差（天然在 ±3 内）。
+	if in.homeRecentMatches >= 3 && in.guestRecentMatches >= 3 {
+		st.factors[2] = (in.homeRecentPoints/in.homeRecentMatches - in.guestRecentPoints/in.guestRecentMatches) * 2
+	}
+	// 4. 交锋：「历史上 A 克 B」，权重小一些（天然在 ±4 内）。
 	if in.historyAvailable {
-		sideShift += clamp((in.historyWinPct-in.historyLosePct)*0.06, -4, 4)
+		st.factors[3] = (in.historyWinPct - in.historyLosePct) * 0.04
 	}
-	// 4. 最近状态
-	if in.recentAvailable {
-		sideShift += clamp(in.recentGoalDiff*3, -4, 4)
-	}
-	// 5. 期望让球 vs 实际盘口
-	if in.combinedHandicap != nil && in.handicapLine != 0 {
-		sideShift += clamp((*in.combinedHandicap-in.handicapLine)*4, -3, 3)
-	}
-	sideShift = clamp(sideShift, -12, 12)
-
-	// 平局权重：大小球盘口与球数均值加权成锚点，低盘/低均值 → 平局加权。
-	goalAnchor := in.goalLine
-	if in.combinedGoals != nil && goalAnchor > 0 {
-		goalAnchor = goalAnchor*0.6 + *in.combinedGoals*0.4
-	} else if in.combinedGoals != nil {
-		goalAnchor = *in.combinedGoals
-	}
-	drawShift := 0.0
-	if goalAnchor > 0 {
-		drawShift = clamp((2.5-goalAnchor)*6, -5, 5)
+	// 5. 亚盘深度：普通人很少看亚盘，只保留小权重。
+	st.factors[4] = in.handicapLine * 1.5
+	for _, f := range st.factors {
+		st.side += f
 	}
 
-	home += sideShift
-	away -= sideShift
-	draw += drawShift
+	// 平局：普通人默认不爱买平；两队「看起来差不多」（赔率接近、排名接近）时买平的人变多。
+	st.drawShift = clamp(3-math.Abs(base[0]-base[2])*0.2, -4, 3)
+	if in.homeRank > 0 && in.guestRank > 0 && math.Abs(float64(in.homeRank-in.guestRank)) <= 3 {
+		st.drawShift++
+	}
+
+	home, draw, away := base[0]+st.side, base[1]+st.drawShift, base[2]-st.side
 	// 平局的加减由主客按占比分摊，保持三项总量平衡。
-	sideTotal := home + away
-	if sideTotal > 0 {
-		home -= drawShift * home / sideTotal
-		away -= drawShift * away / sideTotal
+	if sideTotal := home + away; sideTotal > 0 {
+		home -= st.drawShift * home / sideTotal
+		away -= st.drawShift * away / sideTotal
 	}
+	// 不再截断到 5–85%，只防止偏移过大时出现负数。
+	st.shifted = [3]float64{math.Max(home, 0.5), math.Max(draw, 0.5), math.Max(away, 0.5)}
 
-	home = clamp(home, 5, 85)
-	draw = clamp(draw, 5, 85)
-	away = clamp(away, 5, 85)
-
-	// 6. 羊群放大：线性偏移之后做幂变换，模拟散户对热门的非线性集中。
-	// 均势场次（三项接近）几乎不受影响，热门越突出放大越明显。
-	home = math.Pow(home, retailHerdingGamma)
-	draw = math.Pow(draw, retailHerdingGamma)
-	away = math.Pow(away, retailHerdingGamma)
-
-	total := home + draw + away
-	return [3]float64{
-		round2(home / total * 100),
-		round2(draw / total * 100),
-		round2(away / total * 100),
+	// 跟风放大
+	total := 0.0
+	for i, v := range st.shifted {
+		st.herded[i] = math.Pow(v, retailHerdingGamma)
+		total += st.herded[i]
 	}
+	baseTotal := base[0] + base[1] + base[2]
+	for i := range st.herded {
+		st.herded[i] = st.herded[i] / total * 100
+		st.result[i] = round2((1-retailRationalShare)*st.herded[i] + retailRationalShare*base[i]/baseTotal*100)
+	}
+	return st
+}
+
+// retailBase 普通人看到的赔率：竞彩即时（及初赔）优先，非竞彩用平均欧赔。
+func retailBase(trade sportteryTradeData, averageProbabilities []float64, averageFirst []float64) ([3]float64, *[3]float64) {
+	toProbabilities := func(odds []float64) *[3]float64 {
+		values := probabilitiesFromOdds(odds)
+		if values == nil {
+			return nil
+		}
+		return &[3]float64{values[0], values[1], values[2]}
+	}
+	parse := func(raw []*string) []float64 {
+		if len(raw) < 3 {
+			return nil
+		}
+		values := make([]float64, 3)
+		for i := 0; i < 3; i++ {
+			if raw[i] == nil {
+				return nil
+			}
+			values[i] = parseFloat(*raw[i])
+			if values[i] <= 1 {
+				return nil
+			}
+		}
+		return values
+	}
+	if opening, latest, present := sportteryRecordedPrices(trade.OddsRecord); present {
+		if current := toProbabilities(parse(latest)); current != nil {
+			return *current, toProbabilities(parse(opening))
+		}
+	}
+	var base [3]float64
+	if len(averageProbabilities) >= 3 {
+		base = [3]float64{averageProbabilities[0], averageProbabilities[1], averageProbabilities[2]}
+	}
+	return base, toProbabilities(averageFirst)
+}
+
+// retailComparableRanks 只有两队都有本联赛积分榜（leagueSummary 的 home.all / guest.all）时，
+// 排名才可比；杯赛、友谊赛、国家队（世界排名）等返回 false。
+func retailComparableRanks(history models.HistoryMoney) bool {
+	var summary map[string]json.RawMessage
+	if json.Unmarshal(history.LeagueSummary, &summary) != nil {
+		return false
+	}
+	hasTable := func(side string) bool {
+		var team struct {
+			All *struct {
+				Rank interface{} `json:"rank"`
+			} `json:"all"`
+		}
+		if json.Unmarshal(summary[side], &team) != nil || team.All == nil || team.All.Rank == nil {
+			return false
+		}
+		return fmt.Sprint(team.All.Rank) != ""
+	}
+	return hasTable("home") && hasTable("guest")
+}
+
+// leagueRank 从「12」「联赛第12」之类的排名文本取数字；取不到返回 0。
+func leagueRank(rank string) int {
+	number := regexp.MustCompile(`\d+`).FindString(rank)
+	value, err := strconv.Atoi(number)
+	if err != nil || value <= 0 {
+		return 0
+	}
+	return value
 }
 
 // The comparison changes the stake distribution and settles at the same official prices.

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'dart:typed_data';
 import '../data/offline_repository.dart';
 import '../models/observation_view.dart';
+import '../models/trend_vote.dart' show outcomeLabels;
 import 'observation_details.dart';
 
 const _ink = Color(0xFF142B4B);
@@ -35,6 +36,7 @@ class _ObservationCardState extends State<ObservationCard> {
 
   late SportteryCardValues _markets;
   bool _enhanced = false;
+  Json? _trend;
 
   @override
   void initState() {
@@ -47,6 +49,7 @@ class _ObservationCardState extends State<ObservationCard> {
     _markets = sportteryCardValues(row);
     final view = ObservationView(row);
     _enhanced = view.secondaryEnhanced;
+    _readTrend(row);
     // Old compact records have neither the card fields nor the full market list.
     // Look up only a visible lottery fixture, from its existing offline payload.
     if ((row['sportteryCard'] == null ||
@@ -57,6 +60,79 @@ class _ObservationCardState extends State<ObservationCard> {
         widget.loadDetails != null) {
       _readLegacyMarkets(row);
     }
+  }
+
+  /// 三路投票结果（离线缓存的 trend 字段）。
+  void _readTrend(Json row) {
+    final saved = row['trend'];
+    if (saved is Map) {
+      _trend = Map<String, dynamic>.from(saved);
+      return;
+    }
+    // 旧缓存没有 trend：由仓库在后台从本地明细补齐，卡片不读完整明细。
+    _trend = null;
+  }
+
+  Widget _badge(String label, Color color, Color background) => Padding(
+    padding: const EdgeInsets.only(top: 3),
+    child: Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
+          color: color,
+        ),
+      ),
+    ),
+  );
+
+  Widget? _trendBadge(ObservationView view) {
+    final trend = _trend;
+    if (trend == null) return null;
+    final outcomes = [
+      for (final o in array(trend['outcomes']))
+        if (o is int && o >= 0 && o < 3) o,
+    ];
+    final note = text(trend['note'], '');
+    if (outcomes.isEmpty) {
+      final label = note.contains('放弃')
+          ? '投票放弃'
+          : note.contains('剔除')
+          ? '投票剔除'
+          : null;
+      return label == null
+          ? null
+          : _badge(label, _muted, const Color(0xFFF1F4F8));
+    }
+    final picks = outcomes.length == 1
+        ? outcomeLabels[outcomes.single]
+        : outcomes.map((o) => '主平客'[o]).join('/');
+    if (!view.confirmed) {
+      return _badge(
+        '投票 $picks',
+        const Color(0xFFB67712),
+        const Color(0xFFFFF4E5),
+      );
+    }
+    final h = number(widget.row['homeScore'])!,
+        a = number(widget.row['awayScore'])!;
+    final actual = h > a
+        ? 0
+        : h == a
+        ? 1
+        : 2;
+    final hit = outcomes.contains(actual);
+    return _badge(
+      '投票 $picks · ${hit ? '命中' : '未中'}',
+      hit ? _green : _red,
+      hit ? const Color(0xFFE6F5EF) : const Color(0xFFFFECEC),
+    );
   }
 
   Future<void> _readLegacyMarkets(Json row) async {
@@ -183,6 +259,26 @@ class _ObservationCardState extends State<ObservationCard> {
                             fontWeight: FontWeight.w600,
                           ),
                         ),
+                      if (view.singleLabel.isNotEmpty)
+                        Container(
+                          key: const ValueKey('single-badge'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 1,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFFFECEC),
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                          child: Text(
+                            view.singleLabel,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: _red,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
                       Text(
                         '${widget.showDate ? '${text(row['date'])} ' : ''}${kickoff(row['matchTime'])}',
                         style: const TextStyle(fontSize: 13, color: _muted),
@@ -199,9 +295,9 @@ class _ObservationCardState extends State<ObservationCard> {
             ),
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(10, 18, 10, 18),
+            padding: const EdgeInsets.fromLTRB(10, 16, 10, 16),
             child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
                 Expanded(
                   child: _team(
@@ -211,8 +307,9 @@ class _ObservationCardState extends State<ObservationCard> {
                   ),
                 ),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(8, 9, 8, 0),
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
                   child: Column(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
                         view.confirmed
@@ -225,64 +322,26 @@ class _ObservationCardState extends State<ObservationCard> {
                           letterSpacing: 1,
                         ),
                       ),
-                      const SizedBox(height: 8),
+                      const SizedBox(height: 2),
                       if (view.selected)
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 9,
-                            vertical: 4,
-                          ),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFEDF3FF),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: const Text(
-                            '入选平',
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: _blue,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
+                        _badge('入选平', _blue, const Color(0xFFEDF3FF)),
+                      if (view.trimmedByTightening)
+                        _badge('收缩未入选', _muted, const Color(0xFFF1F4F8)),
                       if (showSecondaryBadge)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 4),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color: secondary == '二次剔除'
-                                  ? const Color(0xFFFFECEC)
-                                  : _enhanced
-                                  ? const Color(0xFFF0EAFE)
-                                  : const Color(0xFFE6F5EF),
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Text(
-                              secondary,
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w700,
-                                color: secondary == '二次剔除'
-                                    ? _red
-                                    : _enhanced
-                                    ? const Color(0xFF6838A7)
-                                    : _green,
-                              ),
-                            ),
-                          ),
+                        _badge(
+                          secondary,
+                          secondary == '二次剔除'
+                              ? _red
+                              : _enhanced
+                              ? const Color(0xFF6838A7)
+                              : _green,
+                          secondary == '二次剔除'
+                              ? const Color(0xFFFFECEC)
+                              : _enhanced
+                              ? const Color(0xFFF0EAFE)
+                              : const Color(0xFFE6F5EF),
                         ),
-                      if (view.confirmed)
-                        const Padding(
-                          padding: EdgeInsets.only(top: 7),
-                          child: Text(
-                            '常规时间',
-                            style: TextStyle(fontSize: 12, color: _muted),
-                          ),
-                        ),
+                      ?_trendBadge(view),
                     ],
                   ),
                 ),
@@ -592,22 +651,35 @@ class _ObservationCardState extends State<ObservationCard> {
           home: home,
         ),
       ),
-      const SizedBox(height: 10),
-      Text(
-        name,
-        textAlign: TextAlign.center,
-        style: const TextStyle(
-          fontSize: 17,
-          fontWeight: FontWeight.w700,
-          color: _ink,
-          height: 1.4,
+      const SizedBox(height: 8),
+      // 名称固定两行高度，主客两侧等高，队徽与比分保持在同一水平线。
+      Builder(
+        builder: (context) => SizedBox(
+          height: MediaQuery.textScalerOf(context).scale(17 * 1.3 * 2),
+          child: Center(
+            child: Text(
+              name,
+              textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w700,
+                color: _ink,
+                height: 1.3,
+              ),
+            ),
+          ),
         ),
       ),
-      const SizedBox(height: 7),
-      Text(
-        standing,
-        textAlign: TextAlign.center,
-        style: const TextStyle(fontSize: 12, color: _muted, height: 1.5),
+      const SizedBox(height: 4),
+      FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Text(
+          standing,
+          maxLines: 1,
+          style: const TextStyle(fontSize: 12, color: _muted),
+        ),
       ),
     ],
   );

@@ -155,6 +155,14 @@ export const getCrossStatistics = (params?: { days?: number; refresh?: number })
 export const getLastDanceStatistics = (params?: { refresh?: number }) =>
   api.get('/admin/statistics/lastdance', { params, timeout: 300000 })
 
+// ---- 假球分布：低赔方没打出即假球（平局算假），按日期 / 联赛 / 赔率档 / 球队摊开 ----
+export const getFakeStatistics = (params?: { refresh?: number }) =>
+  api.get('/admin/statistics/fake', { params, timeout: 300000 })
+export const getFakeTeam = (params: { team: number; opponent?: number }) =>
+  api.get('/admin/statistics/fake/team', { params, timeout: 300000 })
+export const getFakeDay = (params: { date: string }) =>
+  api.get('/admin/statistics/fake/day', { params, timeout: 300000 })
+
 // ---- Trend（趋势球·两队最近 N 场进球/丢球走势）----
 // mode=upcoming（默认）= 未开赛；mode=history（可带 start/end）= 已完赛回测。实时计算，不走快照。
 export const getTrendStatistics = (params?: { mode?: string; start_date?: string; end_date?: string; n?: number }) =>

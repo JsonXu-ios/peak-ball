@@ -277,6 +277,7 @@ func (core *drawObservationCore) enrich(items []drawObservationItem, targets []d
 		items[i].AsianHandicap, items[i].GoalsLine, items[i].EuroOdds = quote.asian, quote.total, quote.euro
 		if value, exists := frontend[items[i].MatchID]; exists {
 			items[i].FrontendAnalysis = value.analysis
+			items[i].GoalIndicators = value.goals
 			items[i].CompanyQuotes = value.companies
 			modelInput = value.modelInput
 			totalsInputs = value.totalsInputs

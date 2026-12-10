@@ -805,7 +805,7 @@ func crawlMatchList(ctx *crawlContext, date string) error {
 			match.Model.HomeLogo = ensureFootballLogo(match.Model.HomeLogo)
 			match.Model.GuestLogo = ensureFootballLogo(match.Model.GuestLogo)
 
-			if err := upsertMoneyRecord(match.Model, itemDate); err != nil {
+			if err := upsertMoneyRecord(match.Model, itemDate, match.Raw); err != nil {
 				ctx.markFailed(match.Model.MatchID, err)
 				continue
 			}
@@ -831,7 +831,11 @@ func crawlHistory(ctx *crawlContext, matchID string) error {
 		ctx.setItemsCount(1)
 	}
 	ctx.setMatchID(matchID)
-	if !ctx.request.Force && hasExistingCrawlerData("history_moneys", "league_stat", matchID) {
+	if crawlerFrozen(ctx, matchID) {
+		ctx.markSkipped(matchID)
+		return nil
+	}
+	if !crawlerForce(ctx, matchID) && hasExistingCrawlerData("history_moneys", "league_stat", matchID) {
 		ctx.markSkipped(matchID)
 		return nil
 	}
@@ -865,13 +869,17 @@ func crawlRank(ctx *crawlContext, matchID string) error {
 		ctx.setItemsCount(1)
 	}
 	ctx.setMatchID(matchID)
+	if crawlerFrozen(ctx, matchID) {
+		ctx.markSkipped(matchID)
+		return nil
+	}
 
 	rankColumn, err := historyRankColumn()
 	if err != nil {
 		ctx.markFailed(matchID, err)
 		return err
 	}
-	if !ctx.request.Force && hasExistingCrawlerData("history_moneys", rankColumn, matchID) {
+	if !crawlerForce(ctx, matchID) && hasExistingCrawlerData("history_moneys", rankColumn, matchID) {
 		ctx.markSkipped(matchID)
 		return nil
 	}
@@ -909,11 +917,16 @@ func crawlOddsEuro(ctx *crawlContext, matchID string) error {
 		ctx.setItemsCount(1)
 	}
 	ctx.setMatchID(matchID)
+	if crawlerFrozen(ctx, matchID) {
+		ctx.markSkipped(matchID)
+		return nil
+	}
 	isJingcai := crawlerMatchIsJingcai(matchID)
 	dataExists := hasExistingCrawlerData("odds_moneys", "data", matchID)
 	tradeExists := !isJingcai || hasExistingCrawlerData("odds_moneys", "sporttery_trade", matchID)
 	pricesExist := !isJingcai || hasExistingCrawlerSportteryOdds(matchID)
-	if !ctx.request.Force && dataExists && tradeExists && pricesExist {
+	force := crawlerForce(ctx, matchID)
+	if !force && dataExists && tradeExists && pricesExist {
 		ctx.markSkipped(matchID)
 		return nil
 	}
@@ -922,7 +935,7 @@ func crawlOddsEuro(ctx *crawlContext, matchID string) error {
 		return err
 	}
 
-	if ctx.request.Force || !dataExists {
+	if force || !dataExists {
 		url := fmt.Sprintf("%s/match/football/%s/odds/euro", vipcAPIBaseURL, matchID)
 		body, err := makeRequest(url)
 		if err != nil {
@@ -936,13 +949,13 @@ func crawlOddsEuro(ctx *crawlContext, matchID string) error {
 		}
 	}
 
-	if isJingcai && (ctx.request.Force || !tradeExists) {
+	if isJingcai && (force || !tradeExists) {
 		if err := crawlSportteryTrade(ctx, matchID); err != nil {
 			ctx.markFailed(matchID, err)
 			return err
 		}
 	}
-	if isJingcai && (ctx.request.Force || !pricesExist) {
+	if isJingcai && (force || !pricesExist) {
 		if err := crawlSportteryOdds(matchID); err != nil {
 			ctx.markFailed(matchID, err)
 			return err
@@ -998,7 +1011,11 @@ func crawlOddsPankou(ctx *crawlContext, matchID string) error {
 		ctx.setItemsCount(1)
 	}
 	ctx.setMatchID(matchID)
-	if !ctx.request.Force && hasExistingCrawlerData("pankou_moneys", "asia_data", matchID) {
+	if crawlerFrozen(ctx, matchID) {
+		ctx.markSkipped(matchID)
+		return nil
+	}
+	if !crawlerForce(ctx, matchID) && hasExistingCrawlerData("pankou_moneys", "asia_data", matchID) {
 		ctx.markSkipped(matchID)
 		return nil
 	}
@@ -1298,6 +1315,7 @@ func databaseColumnExists(tableName string, columnName string) bool {
 		"moneys": {
 			"created_at":    true,
 			"date":          true,
+			"description":   true,
 			"display_state": true,
 			"guest":         true,
 			"guest_logo":    true,
@@ -1315,6 +1333,7 @@ func databaseColumnExists(tableName string, columnName string) bool {
 			"league_name":   true,
 			"match_state":   true,
 			"match_time":    true,
+			"raw_list":      true,
 			"scores":        true,
 			"status":        true,
 			"time":          true,
@@ -1514,8 +1533,11 @@ func crawlerMatchIsJingcai(matchID string) bool {
 	return count > 0
 }
 
-func upsertMoneyRecord(model vipcMatchModel, date string) error {
+func upsertMoneyRecord(model vipcMatchModel, date string, raw json.RawMessage) error {
 	if err := ensureJingcaiIDColumn(); err != nil {
+		return err
+	}
+	if err := ensureMoneyRawListColumn(); err != nil {
 		return err
 	}
 
@@ -1538,11 +1560,90 @@ func upsertMoneyRecord(model vipcMatchModel, date string) error {
 	setExistingMoneyColumn(record, "time", model.Time)
 	setExistingMoneyColumn(record, "display_state", model.DisplayState)
 	setExistingMoneyColumn(record, "jingcai_id", crawlerOptionalString(model.JingcaiID))
+	// 列表里比赛下方的说明文字，如「胜平负单关」「胜平负单关 中立场：…」。
+	setExistingMoneyColumn(record, "description", strings.TrimSpace(model.Description))
+	// 原始列表数据原样存档：以后需要没单独拆列的字段时可以直接取，不依赖源站再次返回。
+	if json.Valid(raw) {
+		setExistingMoneyColumn(record, "raw_list", string(raw))
+	}
 	setExistingMoneyColumn(record, "home_logo", model.HomeLogo)
 	setExistingMoneyColumn(record, "guest_logo", model.GuestLogo)
 	setExistingMoneyColumn(record, "match_time", model.MatchTime)
 
+	if model.Status != crawlerNotStartedStatus && crawlerMatchListed(model.MatchID) {
+		record = crawlerResultOnly(record)
+	}
 	return upsertMoneyColumns(model.MatchID, record)
+}
+
+// 未开始状态码（源站 status = 0）。其它状态（进行中、完场、推迟、取消等）都算「已不是未开始」。
+const crawlerNotStartedStatus = 0
+
+// 不是未开始的比赛重新同步时只允许改动的列：赛果和比赛状态。
+// 排名、说明、原始列表、球队信息等保持开赛前入库的样子。
+var crawlerResultColumns = map[string]bool{
+	"scores": true, "home_score": true, "guest_score": true,
+	"status": true, "match_state": true, "time": true, "display_state": true,
+}
+
+func crawlerResultOnly(record map[string]interface{}) map[string]interface{} {
+	kept := map[string]interface{}{"match_id": record["match_id"]}
+	for column, value := range record {
+		if crawlerResultColumns[column] {
+			kept[column] = value
+		}
+	}
+	return kept
+}
+
+// crawlerMatchListed 判断比赛是否已经从比赛列表入过库（详情接口建的占位行不算）。
+func crawlerMatchListed(matchID string) bool {
+	query := database.DB.Table("moneys").Where("match_id = ?", matchID)
+	if databaseColumnExists("moneys", "display_state") {
+		query = query.Where("display_state IS NULL OR display_state <> ?", "detail_only")
+	}
+	var count int64
+	query.Count(&count)
+	return count > 0
+}
+
+// crawlerMatchStarted 判断库里这场比赛是否已经不是未开始。
+// 库里没有这场、或只有详情占位行时按未开始处理。
+func crawlerMatchStarted(matchID string) bool {
+	query := database.DB.Table("moneys").Where("match_id = ? AND status IS NOT NULL AND status <> ?", matchID, crawlerNotStartedStatus)
+	if databaseColumnExists("moneys", "display_state") {
+		query = query.Where("display_state IS NULL OR display_state <> ?", "detail_only")
+	}
+	var count int64
+	query.Count(&count)
+	return count > 0
+}
+
+// 开赛前入库的历史、排名、赔率、盘口是证据，开赛后源站返回的是更新过的数据，所以：
+//   - 未开始：照常，缺了就拉，勾强制就重拉覆盖。
+//   - 不是未开始、没勾强制：一律不拉，缺了也不补。
+//   - 不是未开始、勾了强制：只补缺失的，已有的不覆盖。
+func crawlerFetchPolicy(requestForce bool, started bool) (frozen bool, overwrite bool) {
+	return started && !requestForce, requestForce && !started
+}
+
+// crawlerFrozen：这场比赛的详情这次完全不拉。
+func crawlerFrozen(ctx *crawlContext, matchID string) bool {
+	frozen, _ := crawlerFetchPolicy(ctx.request.Force, crawlerMatchStarted(matchID))
+	return frozen
+}
+
+// crawlerForce：这场比赛已有的详情是否重拉覆盖。
+func crawlerForce(ctx *crawlContext, matchID string) bool {
+	_, overwrite := crawlerFetchPolicy(ctx.request.Force, crawlerMatchStarted(matchID))
+	return overwrite
+}
+
+func ensureMoneyRawListColumn() error {
+	if databaseColumnExists("moneys", "raw_list") {
+		return nil
+	}
+	return database.DB.Exec("ALTER TABLE moneys ADD COLUMN raw_list JSON NULL").Error
 }
 
 func ensureJingcaiIDColumn() error {
@@ -1684,6 +1785,22 @@ type vipcMatchListItem struct {
 
 type vipcMatch struct {
 	Model vipcMatchModel `json:"model"`
+	// Raw 是源站列表里这场比赛的原始 JSON，原样存档（见 upsertMoneyRecord）。
+	Raw json.RawMessage `json:"-"`
+}
+
+func (m *vipcMatch) UnmarshalJSON(data []byte) error {
+	var wrapper struct {
+		Model json.RawMessage `json:"model"`
+	}
+	if err := json.Unmarshal(data, &wrapper); err != nil {
+		return err
+	}
+	if len(wrapper.Model) == 0 || string(wrapper.Model) == "null" {
+		return nil
+	}
+	m.Raw = append(json.RawMessage(nil), wrapper.Model...)
+	return json.Unmarshal(wrapper.Model, &m.Model)
 }
 
 type vipcMatchModel struct {
@@ -1707,4 +1824,5 @@ type vipcMatchModel struct {
 	GuestLogo    string `json:"guestLogo"`
 	DisplayState string `json:"displayState"`
 	JingcaiID    any    `json:"jingcaiId"`
+	Description  string `json:"description"`
 }

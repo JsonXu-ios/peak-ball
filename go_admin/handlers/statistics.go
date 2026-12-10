@@ -270,6 +270,7 @@ type statisticsHistoryMatch struct {
 
 type statisticsTeamForm struct {
 	For, Against, Matches float64
+	Points                float64 // 近 5 场积分：胜 3 平 1 负 0
 }
 
 // Tuning knobs for the directional signals. Kept as named constants so the
@@ -1304,14 +1305,20 @@ func statisticsRecentForm(rows []statisticsHistoryMatch, team string) statistics
 		if form.Matches >= 5 {
 			break
 		}
+		teamFor, teamAgainst := 0, 0
 		if row.Home == team {
-			form.For += float64(row.HomeScore)
-			form.Against += float64(row.GuestScore)
+			teamFor, teamAgainst = row.HomeScore, row.GuestScore
 		} else if row.Guest == team {
-			form.For += float64(row.GuestScore)
-			form.Against += float64(row.HomeScore)
+			teamFor, teamAgainst = row.GuestScore, row.HomeScore
 		} else {
 			continue
+		}
+		form.For += float64(teamFor)
+		form.Against += float64(teamAgainst)
+		if teamFor > teamAgainst {
+			form.Points += 3
+		} else if teamFor == teamAgainst {
+			form.Points++
 		}
 		form.Matches++
 	}

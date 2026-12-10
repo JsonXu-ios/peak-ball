@@ -238,6 +238,7 @@ type recentStats struct {
 	MaxFor  float64
 	Matches float64
 	Streak  float64
+	Points  float64 // 近 5 场积分：胜 3 平 1 负 0
 	Last    []interface{}
 }
 
@@ -504,19 +505,25 @@ func buildAnalysisFromData(match models.Money, history models.HistoryMoney, odds
 	})
 	combinedHandicapAverage := roundedFloatPointer((historyGoalDiff + recentGoalDiff) / 2)
 
-	// 加权散户心理：隐含概率为基底，用亚盘/大小球/历史/近况/均值做纯本地权重偏移，不使用竞彩数据。
+	// 加权散户心理：从普通彩民看到的赔率出发（竞彩优先），按赔率变动、排名、近况、交锋、亚盘做偏移。
+	retailProbabilities, retailOpening := retailBase(sportteryTrade, probabilities, resolveAverageFirstOdds(odds, oddsRows))
+	homeRankNumber, guestRankNumber := 0, 0
+	if retailComparableRanks(history) {
+		homeRankNumber, guestRankNumber = leagueRank(match.HomeRank), leagueRank(match.GuestRank)
+	}
 	retailDistribution := simulatedRetailDistribution(retailWeightInputs{
-		probabilities:    [3]float64{probabilities[0], probabilities[1], probabilities[2]},
-		handicapLine:     yapanPankou2,
-		openingLine:      yapanPankou1,
-		goalLine:         qiushuPankou2,
-		historyWinPct:    historyWinPct,
-		historyLosePct:   historyLosePct,
-		historyAvailable: historySampleAvailable,
-		recentGoalDiff:   recentGoalDiff,
-		recentAvailable:  recentSampleAvailable,
-		combinedHandicap: combinedHandicapAverage,
-		combinedGoals:    combinedGoalAverage,
+		probabilities:        retailProbabilities,
+		openingProbabilities: retailOpening,
+		handicapLine:         yapanPankou2,
+		historyWinPct:        historyWinPct,
+		historyLosePct:       historyLosePct,
+		historyAvailable:     historySampleAvailable,
+		homeRecentPoints:     homeRecent.Points,
+		homeRecentMatches:    homeRecent.Matches,
+		guestRecentPoints:    guestRecent.Points,
+		guestRecentMatches:   guestRecent.Matches,
+		homeRank:             homeRankNumber,
+		guestRank:            guestRankNumber,
 	})
 
 	sanhuxinli := []string{formatPercent(retailDistribution[0]), formatPercent(retailDistribution[1]), formatPercent(retailDistribution[2]), fmt.Sprintf("%s~%s", firstNonEmptyString(match.HomeRank, "-"), firstNonEmptyString(match.GuestRank, "-")), historySignal(againstSummary, match.Home, match.Guest)}
@@ -1051,6 +1058,9 @@ func summarizeRecent(list []analysisHistoryMatch, team string) recentStats {
 		stats.Matches++
 		if teamFor > teamAgainst {
 			stats.Streak++
+			stats.Points += 3
+		} else if teamFor == teamAgainst {
+			stats.Points++
 		}
 		if i == 0 {
 			stats.Last = []interface{}{row.MatchTime, row.Home, row.Guest, row.Goal[0], row.Goal[1], row.League}

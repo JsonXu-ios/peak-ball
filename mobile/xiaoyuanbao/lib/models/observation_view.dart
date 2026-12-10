@@ -161,11 +161,29 @@ SportteryCardValues sportteryCardValues(Json row) {
   );
 }
 
+/// 入选平收缩开关（设置页切换，默认关闭 = 原样入选）。
+bool tightenDrawSelection = false;
+
+/// 收缩门槛：只保留模型平局分 ≥ 此值的入选平。取自 11/01–11/22 入选场次
+/// （模型 sporttery-draw-observation-v2-20261123）的分数前 30%；模型重训后需要重新确定。
+const tightenMinScore = 0.2832;
+
 class ObservationView {
   ObservationView(this.row);
   final Json row;
   String get id => text(row['matchId'], '');
   bool get sporttery => text(row['jingcaiId'], '').isNotEmpty;
+
+  /// 竞彩单关（来自源站列表的说明文字）。
+  bool get singleSpf => row['singleSpf'] == true;
+  bool get singleRqspf => row['singleRqspf'] == true;
+  String get singleLabel => singleSpf && singleRqspf
+      ? '胜平负+让球单关'
+      : singleSpf
+      ? '胜平负单关'
+      : singleRqspf
+      ? '让球单关'
+      : '';
   Json get analysis => object(row['frontendAnalysis']);
   Json get signal =>
       object(row[sporttery ? 'frozenDrawSignal' : 'nonSportterySignal']);
@@ -176,7 +194,16 @@ class ObservationView {
           whole(signal['headToHeadSample']) &&
           (signal['state'] != 'selected' ||
               number(signal['headToHeadSample'])! >= 1);
-  bool get selected => signal['state'] == 'selected' && validSelectionMetadata;
+  bool get selected =>
+      signal['state'] == 'selected' &&
+      validSelectionMetadata &&
+      !trimmedByTightening;
+
+  /// 原本入选，但开启「入选平收缩」后因模型分不足被去掉。
+  bool get trimmedByTightening =>
+      tightenDrawSelection &&
+      signal['state'] == 'selected' &&
+      (number(signal['score']) ?? -1) < tightenMinScore;
   bool get confirmed =>
       row['settled'] == true &&
       row['regulationSettled'] == true &&
@@ -193,6 +220,7 @@ class ObservationView {
           ? '命中平局'
           : '入选 · 未打平';
     }
+    if (trimmedByTightening) return '收缩未入选';
     if (signal['state'] == 'not_selected') return '未入选';
     return '数据不足';
   }

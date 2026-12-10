@@ -143,6 +143,12 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/statistics/TrendBall.vue'),
         meta: { title: '趋势球', icon: 'mdi-chart-line' },
       },
+      {
+        path: 'statistics/fake',
+        name: 'FakeDistribution',
+        component: () => import('@/views/statistics/FakeDistribution.vue'),
+        meta: { title: '假球分布', icon: 'mdi-drama-masks' },
+      },
     ],
   },
   {

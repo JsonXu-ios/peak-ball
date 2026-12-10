@@ -73,6 +73,7 @@ const menuItems = computed(() => [
       { title: '最后一舞', icon: 'mdi-dance-ballroom', to: '/statistics/lastdance' },
       { title: '终章', icon: 'mdi-flag-checkered', to: '/statistics/finale' },
       { title: '趋势球', icon: 'mdi-chart-line', to: '/statistics/trend' },
+      { title: '假球分布', icon: 'mdi-drama-masks', to: '/statistics/fake' },
     ],
   },
 ])

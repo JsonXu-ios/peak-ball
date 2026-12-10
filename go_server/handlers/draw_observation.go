@@ -54,8 +54,12 @@ type drawObservationEuroOdds struct {
 }
 
 type drawObservationItem struct {
-	MatchID             string                           `json:"matchId"`
-	JingcaiID           string                           `json:"jingcaiId"`
+	MatchID   string `json:"matchId"`
+	JingcaiID string `json:"jingcaiId"`
+	// 源站列表里比赛下方的说明文字；单关标记从中识别。
+	Description         string                           `json:"description,omitempty"`
+	SingleSpf           bool                             `json:"singleSpf,omitempty"`
+	SingleRqspf         bool                             `json:"singleRqspf,omitempty"`
 	Date                string                           `json:"date"`
 	MatchTime           time.Time                        `json:"matchTime"`
 	League              string                           `json:"league"`
@@ -76,6 +80,7 @@ type drawObservationItem struct {
 	GoalsLine           drawObservationLine              `json:"goalsLine"`
 	EuroOdds            drawObservationEuroOdds          `json:"euroOdds"`
 	FrontendAnalysis    *drawObservationFrontendAnalysis `json:"frontendAnalysis,omitempty"`
+	GoalIndicators      *drawObservationGoalIndicators   `json:"goalIndicators,omitempty"`
 	CompanyQuotes       []drawObservationCompanyQuotes   `json:"companyQuotes,omitempty"`
 	Sources             []string                         `json:"sources"`
 	Warnings            []string                         `json:"warnings"`
@@ -920,7 +925,8 @@ func buildDrawObservations(data drawObservationData, q drawObservationQuery) dra
 			warnings = append(warnings, fmt.Sprintf("客队赛前可核对记录仅 %d 场", away.Sample))
 		}
 		_, _, regulationSettled := drawRegulationResult(m)
-		response.Items = append(response.Items, drawObservationItem{MatchID: g.ID, JingcaiID: m.JingcaiID, Date: drawObservationDate(m), MatchTime: g.Kickoff, League: drawObservationLeague(m), Home: m.Home, Guest: m.Guest, HomeLogo: m.HomeLogo, GuestLogo: m.GuestLogo, HomeScore: m.HomeScore, AwayScore: m.GuestScore, Status: m.Status, DisplayState: m.DisplayState, Settled: drawCompleted(m), RegulationSettled: &regulationSettled, HomeRecent: home, AwayRecent: away, HeadToHead: windows.h2h, AsianHandicap: ah, GoalsLine: gl, EuroOdds: drawObservationEuro(data.Odds[g.ID]), Sources: append([]string{}, target.Sources...), Warnings: warnings})
+		singleSpf, singleRqspf := sportterySingleFlags(m.Description)
+		response.Items = append(response.Items, drawObservationItem{MatchID: g.ID, JingcaiID: m.JingcaiID, Description: strings.TrimSpace(m.Description), SingleSpf: singleSpf, SingleRqspf: singleRqspf, Date: drawObservationDate(m), MatchTime: g.Kickoff, League: drawObservationLeague(m), Home: m.Home, Guest: m.Guest, HomeLogo: m.HomeLogo, GuestLogo: m.GuestLogo, HomeScore: m.HomeScore, AwayScore: m.GuestScore, Status: m.Status, DisplayState: m.DisplayState, Settled: drawCompleted(m), RegulationSettled: &regulationSettled, HomeRecent: home, AwayRecent: away, HeadToHead: windows.h2h, AsianHandicap: ah, GoalsLine: gl, EuroOdds: drawObservationEuro(data.Odds[g.ID]), Sources: append([]string{}, target.Sources...), Warnings: warnings})
 	}
 	return response
 }
@@ -940,4 +946,13 @@ func drawObservationLeague(m models.Money) string {
 		return drawLeagueName(m.League)
 	}
 	return drawLeagueName(m.LeagueName)
+}
+
+// sportterySingleFlags 从源站说明文字识别竞彩单关：「胜平负单关」「让球胜平负单关」（也写作「让球单关」）。
+func sportterySingleFlags(description string) (spf bool, rqspf bool) {
+	text := strings.ReplaceAll(description, " ", "")
+	rqspf = strings.Contains(text, "让球胜平负单关") || strings.Contains(text, "让球单关")
+	rest := strings.ReplaceAll(strings.ReplaceAll(text, "让球胜平负单关", ""), "让球单关", "")
+	spf = strings.Contains(rest, "胜平负单关")
+	return
 }

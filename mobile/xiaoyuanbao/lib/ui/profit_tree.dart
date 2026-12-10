@@ -90,13 +90,26 @@ class _ProfitTree extends StatelessWidget {
               for (final group in groups) ...[
                 Padding(
                   padding: const EdgeInsets.only(top: 14, bottom: 4),
-                  child: Text(
-                    group.name,
-                    style: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w800,
-                      color: _ink,
-                    ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        group.name,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w800,
+                          color: _ink,
+                        ),
+                      ),
+                      for (final row in group.rows)
+                        if (row.book.payoutRate case final payout?)
+                          Text(
+                            '${_bookName(row)} 返还率 ${percent(payout)} · '
+                            '抽水 ${percent(100 - payout)}',
+                            key: ValueKey('margin-${row.source}'),
+                            style: const TextStyle(color: _muted, fontSize: 12),
+                          ),
+                    ],
                   ),
                 ),
                 Padding(
@@ -153,6 +166,15 @@ class _ProfitTree extends StatelessWidget {
         },
       ),
     );
+  }
+
+  /// 抽水行的名称：同一家赔率取其名（竞彩/威廉/亚盘…），混用多家时写「欧赔」。
+  String _bookName(_MarketRow row) {
+    final names = {
+      for (final quote in row.quotes)
+        if (quote.value != null) quote.label.replaceAll('赔率', ''),
+    };
+    return names.length == 1 ? names.first : '欧赔';
   }
 
   Widget _tick(String value) => Text(
@@ -308,10 +330,20 @@ class _ProfitTree extends StatelessWidget {
             if (comparison != null) ...[
               const SizedBox(height: 4),
               aligned(
-                _metric(
-                  '模拟支持率',
-                  percent(comparison.shares[index]),
-                  const Color(0xFF1D5FA5),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _metric(
+                      '模拟支持率',
+                      percent(comparison.shares[index]),
+                      const Color(0xFF1D5FA5),
+                    ),
+                    _metric(
+                      '模拟盈亏率',
+                      percent(comparison.rates[index], signed: true),
+                      profitColor(simulatedProfit),
+                    ),
+                  ],
                 ),
                 simulatedProfit == null
                     ? chart(null)

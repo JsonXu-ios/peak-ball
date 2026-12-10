@@ -109,7 +109,8 @@ class _ObservationPageState extends State<ObservationPage>
             return false;
           }
           if (_selection == 'selected' && !view.selected ||
-              _selection == 'not_selected' && view.selected) {
+              _selection == 'not_selected' && view.selected ||
+              _selection == 'single' && !view.singleSpf && !view.singleRqspf) {
             return false;
           }
           if (_status == 'settled' && !view.confirmed ||
@@ -220,7 +221,30 @@ class _ObservationPageState extends State<ObservationPage>
                     height: 1.6,
                   ),
                 ),
-                const SizedBox(height: 22),
+                const SizedBox(height: 8),
+                SwitchListTile(
+                  key: const ValueKey('tighten-switch'),
+                  contentPadding: EdgeInsets.zero,
+                  value: repo.tightenSelection,
+                  onChanged: (value) async {
+                    await repo.setTightenSelection(value);
+                    update(() {});
+                  },
+                  title: const Text(
+                    '入选平收缩',
+                    style: TextStyle(fontWeight: FontWeight.w700, color: ink),
+                  ),
+                  subtitle: Text(
+                    '只保留模型平局分 ≥ ${tightenMinScore.toStringAsFixed(4)} 的入选平（约前 30%）。'
+                    '样本外平局率约 30%，与按赔率挑选相当。关闭即恢复原样。',
+                    style: const TextStyle(
+                      fontSize: 13,
+                      color: muted,
+                      height: 1.5,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton.icon(
@@ -656,6 +680,7 @@ class _ObservationPageState extends State<ObservationPage>
                 PopupMenuItem(value: 'all', child: Text('全部入选状态')),
                 PopupMenuItem(value: 'selected', child: Text('只看入选平')),
                 PopupMenuItem(value: 'not_selected', child: Text('只看未入选')),
+                PopupMenuItem(value: 'single', child: Text('只看单关')),
               ],
               child: Padding(
                 padding: const EdgeInsets.symmetric(
@@ -670,6 +695,7 @@ class _ObservationPageState extends State<ObservationPage>
                         'all': '入选筛选',
                         'selected': '入选平',
                         'not_selected': '未入选',
+                        'single': '单关',
                       }[_selection]!,
                     ),
                     const Icon(Icons.expand_more, size: 17),

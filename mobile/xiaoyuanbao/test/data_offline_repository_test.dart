@@ -17,6 +17,8 @@ class FakeSource {
   int failBatch = -1;
   bool corrupt = false;
   List<String> lastBatchIds = [];
+  int? maxBatch;
+  final batchSizes = <int>[];
   final String snapshot = 'a' * 64;
   Map<String, String> get payloads =>
       rows.map((key, value) => MapEntry(key, jsonEncode(value)));
@@ -31,6 +33,7 @@ class FakeSource {
           'modelVersion': 'november-test',
           'scheduleTimezone': 'Asia/Shanghai',
           'total': rows.length,
+          'maxBatch': ?maxBatch,
           'entries': payloads.entries
               .map((e) => {'matchId': e.key, 'revision': digest(e.value)})
               .toList(),
@@ -43,6 +46,7 @@ class FakeSource {
     if (batches == failBatch) return http.Response('network failure', 503);
     final requestBody = jsonDecode(request.body) as Map;
     lastBatchIds = List<String>.from(requestBody['ids'] as List);
+    batchSizes.add(lastBatchIds.length);
     return http.Response(
       jsonEncode({
         'snapshot': snapshot,
@@ -215,6 +219,63 @@ void main() {
       expect(repo.matches.length, 22);
     },
   );
+
+  test(
+    'uses the server batch limit and downloads batches in parallel',
+    () async {
+      source.rows = {
+        for (var i = 0; i < 45; i++) '$i': {'matchId': '$i'},
+      };
+      source.maxBatch = 10;
+      await repo.sync();
+      expect(repo.lastError, isNull);
+      expect(source.batchSizes, unorderedEquals([10, 10, 10, 10, 5]));
+      expect(repo.matches.length, 45);
+      source.rows = {
+        for (var i = 0; i < 45; i++) '$i': {'matchId': '$i', 'home': 'x'},
+      };
+      source.maxBatch = 100;
+      source.batchSizes.clear();
+      await repo.sync();
+      expect(source.batchSizes, [45]);
+      expect(repo.matches.every((m) => m['home'] == 'x'), isTrue);
+    },
+  );
+
+  test('old cached cards gain the vote result from local details', () async {
+    final folder = await Directory.systemTemp.createTemp('yuanbao-trend-');
+    final path = '${folder.path}/offline.db';
+    addTearDown(() async {
+      await repo.close();
+      await folder.delete(recursive: true);
+    });
+    Future<OfflineRepository> reopen() async {
+      await repo.close();
+      return OfflineRepository.open(
+        databasePath: path,
+        factory: databaseFactoryFfi,
+        clientFactory: () => MockClient(source.handle),
+      );
+    }
+
+    repo = await reopen();
+    source.rows = {
+      '1': {'matchId': '1'},
+    };
+    await repo.sync();
+    expect(repo.matches.single['trend'], isA<Map>());
+    await repo.close();
+    final db = await databaseFactoryFfi.openDatabase(path);
+    await db.rawUpdate(
+      "UPDATE records SET view = replace(view, 'single-v2', 'old-rule')",
+    );
+    await db.close();
+    repo = await reopen();
+    // 和 App 一样：打开后马上自动同步，补算与同步同时进行。
+    await Future.wait([repo.sync(), repo.viewUpgrade]);
+    expect(repo.lastError, isNull);
+    expect((repo.matches.single['trend'] as Map)['rule'], 'single-v2');
+  });
 
   test('wrong checksum cannot replace saved cache', () async {
     source.rows = {

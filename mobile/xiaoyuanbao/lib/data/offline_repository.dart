@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data' show BytesBuilder;
+import 'dart:isolate';
+import 'dart:math' show min;
+import 'dart:typed_data' show BytesBuilder, Uint8List;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
@@ -10,7 +12,8 @@ import 'package:http/io_client.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 import '../models/observation_view.dart'
-    show ObservationView, sportteryCardValues;
+    show ObservationView, sportteryCardValues, tightenDrawSelection;
+import '../models/trend_vote.dart' show trendRule, trendSummary;
 import 'team_logos.dart';
 
 abstract class ObservationRepository extends ChangeNotifier {
@@ -30,6 +33,13 @@ abstract class ObservationRepository extends ChangeNotifier {
   Future<Uint8List?> teamLogo(String source);
   String? get logoProgress;
   String get syncStatus => '正在下载并校验 $completed / $total 场变更';
+
+  /// 入选平收缩开关；关闭即恢复原样。
+  bool get tightenSelection => tightenDrawSelection;
+  Future<void> setTightenSelection(bool value) async {
+    tightenDrawSelection = value;
+    notifyListeners();
+  }
 }
 
 /// Downloaded records are staged in SQLite and verified against the immutable
@@ -126,7 +136,14 @@ class OfflineRepository extends ObservationRepository {
     if (settings.isNotEmpty) {
       repo.serverUrl = settings.single['value'] as String;
     }
+    final tighten = await db.query(
+      'settings',
+      where: 'key = ?',
+      whereArgs: ['tightenSelection'],
+    );
+    tightenDrawSelection = tighten.isNotEmpty && tighten.single['value'] == '1';
     await repo._load();
+    repo._scheduleViewUpgrade();
     return repo;
   }
 
@@ -151,6 +168,15 @@ class OfflineRepository extends ObservationRepository {
   }
 
   @override
+  Future<void> setTightenSelection(bool value) async {
+    await _db.insert('settings', {
+      'key': 'tightenSelection',
+      'value': value ? '1' : '0',
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    await super.setTightenSelection(value);
+  }
+
+  @override
   Future<void> setServer(String input) async {
     final normalized = normalizeServer(input);
     if (normalized == serverUrl) return;
@@ -164,6 +190,100 @@ class OfflineRepository extends ObservationRepository {
     }, conflictAlgorithm: ConflictAlgorithm.replace);
     await _load();
     _notify();
+    _scheduleViewUpgrade();
+  }
+
+  Future<void>? _viewUpgrade;
+  @visibleForTesting
+  Future<void> get viewUpgrade => _viewUpgrade ?? Future.value();
+
+  /// 旧版缓存的卡片数据没有三路投票结果，或投票规则已更新（trendRule）。从本机已保存的明细补算一次，
+  /// 不联网；按 revision 写回，避免覆盖同步期间刚换上的新记录。
+  void _scheduleViewUpgrade() {
+    _viewUpgrade ??= _upgradeViews().whenComplete(() => _viewUpgrade = null);
+  }
+
+  Future<void> _upgradeViews() async {
+    final server = serverUrl;
+    try {
+      final pending = {
+        for (final row in await _db.query(
+          'records',
+          columns: ['id'],
+          where: 'server=? AND view NOT LIKE ?',
+          whereArgs: [server, '%"rule":"$trendRule"%'],
+        ))
+          row['id'] as String,
+      };
+      if (pending.isEmpty) return;
+      // 最近的比赛先补，打开就能看到；其余在后台慢慢补。
+      final ids = [
+        for (final row in matches.reversed)
+          if (pending.remove(row['matchId'])) row['matchId'] as String,
+        ...pending,
+      ];
+      for (var start = 0; start < ids.length; start += 100) {
+        if (_closed || server != serverUrl) return;
+        final chunk = ids.sublist(start, min(start + 100, ids.length));
+        final rows = await _db.query(
+          'records',
+          columns: ['id', 'revision', 'payload'],
+          where:
+              'server=? AND id IN (${List.filled(chunk.length, '?').join(',')})',
+          whereArgs: [server, ...chunk],
+        );
+        final views = await _rebuildViewsInIsolate([
+          for (final r in rows)
+            [
+              r['id'] as String,
+              r['revision'] as String,
+              r['payload'] as String,
+            ],
+        ]);
+        if (_closed || server != serverUrl) return;
+        final batch = _db.batch();
+        for (final v in views) {
+          batch.update(
+            'records',
+            {'view': v[2]},
+            where: 'server=? AND id=? AND revision=?',
+            whereArgs: [server, v[0], v[1]],
+          );
+        }
+        final counts = await batch.commit();
+        if (_closed || server != serverUrl) return;
+        // 只替换确实写回的记录（同步期间被新版本替换的跳过），并立即刷新列表。
+        final updated = <String, Map<String, dynamic>>{
+          for (var i = 0; i < views.length; i++)
+            if (counts[i] == 1) views[i][0]: _object(jsonDecode(views[i][2])),
+        };
+        if (updated.isEmpty) continue;
+        matches = [for (final row in matches) updated[row['matchId']] ?? row];
+        _notify();
+      }
+    } catch (_) {
+      // 补算失败不影响已有缓存；下次打开 App 会再试。
+    }
+  }
+
+  static Future<List<List<String>>> _rebuildViewsInIsolate(
+    List<List<String>> rows,
+  ) => Isolate.run(() => _rebuildViews(rows));
+
+  static List<List<String>> _rebuildViews(List<List<String>> rows) {
+    final out = <List<String>>[];
+    for (final r in rows) {
+      try {
+        out.add([
+          r[0],
+          r[1],
+          jsonEncode(_compactView(_object(jsonDecode(r[2])))),
+        ]);
+      } catch (_) {
+        // 单场明细损坏时保留原卡片数据。
+      }
+    }
+    return out;
   }
 
   Future<void> _load({
@@ -389,56 +509,63 @@ class OfflineRepository extends ObservationRepository {
         });
       }
       await manifestBatch.commit(noResult: true);
-      for (var offset = 0; offset < needed.length; offset += 20) {
-        check();
-        final ids = needed.skip(offset).take(20).toList();
-        final response = await _post(
-          client,
-          server,
-          '/api/mobile/sync/batch',
-          {'snapshot': manifest['snapshot'], 'ids': ids},
-          cancel,
-          const Duration(minutes: 2),
-          64 << 20,
-        );
-        check();
-        if (response['snapshot'] != manifest['snapshot'] ||
-            response['rows'] is! List ||
-            (response['rows'] as List).length != ids.length) {
-          throw const FormatException('下载的数据不属于当前快照');
-        }
-        final pending = ids.toSet();
-        final batch = _db.batch();
-        for (final raw in response['rows'] as List) {
-          final row = _object(raw);
-          final id = row['matchId'];
-          final payload = row['payload'];
-          if (id is! String ||
-              !pending.remove(id) ||
-              payload is! String ||
-              row['revision'] != entries[id] ||
-              sha256.convert(utf8.encode(payload)).toString() != entries[id]) {
-            throw const FormatException('比赛数据校验失败，原缓存已保留');
+      // 新后台在清单里给出单批上限（maxBatch），旧后台没有则沿用 20。
+      // 多批并发下载；校验与解析放到后台 isolate，避免卡住界面。
+      final batchSize = switch (manifest['maxBatch']) {
+        final int n when n >= 1 && n <= 200 => n,
+        _ => 20,
+      };
+      final snapshot = manifest['snapshot'] as String;
+      final chunks = [
+        for (var offset = 0; offset < needed.length; offset += batchSize)
+          needed.sublist(offset, min(offset + batchSize, needed.length)),
+      ];
+      var next = 0;
+      Object? failure;
+      StackTrace? failureTrace;
+      Future<void> worker() async {
+        while (failure == null && next < chunks.length) {
+          final ids = chunks[next++];
+          try {
+            check();
+            final bytes = await _postBytes(
+              client,
+              server,
+              '/api/mobile/sync/batch',
+              {'snapshot': snapshot, 'ids': ids},
+              cancel,
+              const Duration(minutes: 2),
+              64 << 20,
+            );
+            check();
+            final rows = await _verifyInIsolate(bytes, snapshot, ids, {
+              for (final id in ids) id: entries[id]!,
+            });
+            check();
+            final batch = _db.batch();
+            for (final row in rows) {
+              batch.insert('staged', {
+                'token': server,
+                ...row,
+              }, conflictAlgorithm: ConflictAlgorithm.replace);
+            }
+            await batch.commit(noResult: true);
+            check();
+            completed += ids.length;
+            syncStatus = '正在下载并校验 $completed / $total 场变更';
+            _notify();
+          } catch (error, trace) {
+            // 已在途的其他批次照常完成并落盘，便于下次续传；之后再抛出首个错误。
+            failure ??= error;
+            failureTrace ??= trace;
           }
-          final decoded = _object(jsonDecode(payload));
-          if (decoded['matchId'] != id) {
-            throw const FormatException('比赛编号与下载清单不一致');
-          }
-          batch.insert('staged', {
-            'token': server,
-            'id': id,
-            'revision': entries[id],
-            'payload': payload,
-            'view': jsonEncode(_compactView(decoded)),
-          }, conflictAlgorithm: ConflictAlgorithm.replace);
         }
-        if (pending.isNotEmpty) throw const FormatException('部分比赛尚未下载完成');
-        await batch.commit(noResult: true);
-        check();
-        completed += ids.length;
-        syncStatus = '正在下载并校验 $completed / $total 场变更';
-        _notify();
       }
+
+      await Future.wait([
+        for (var i = 0; i < min(_syncConcurrency, chunks.length); i++) worker(),
+      ]);
+      if (failure != null) Error.throwWithStackTrace(failure!, failureTrace!);
       check();
       final synced = DateTime.now().toUtc().toIso8601String();
       // The final SQLite commit is indivisible. Cancellation is available while
@@ -602,6 +729,8 @@ class OfflineRepository extends ObservationRepository {
       'displayState',
       'settled',
       'regulationSettled',
+      'singleSpf',
+      'singleRqspf',
       'frozenDrawSignal',
       'nonSportterySignal',
       'scoreRecommendation',
@@ -610,6 +739,7 @@ class OfflineRepository extends ObservationRepository {
       result[key] = _pick(source[key], ['sample', 'draws']);
     }
     result['secondaryEnhanced'] = ObservationView(source).secondaryEnhanced;
+    result['trend'] = trendSummary(source);
     result['secondaryDecision'] = _pick(source['secondaryDecision'], [
       'version',
       'threshold',
@@ -692,6 +822,56 @@ class OfflineRepository extends ObservationRepository {
     };
   }
 
+  static const _syncConcurrency = 3;
+
+  static Future<List<Map<String, String>>> _verifyInIsolate(
+    Uint8List bytes,
+    String snapshot,
+    List<String> ids,
+    Map<String, String> revisions,
+  ) => Isolate.run(() => _verifyBatch(bytes, snapshot, ids, revisions));
+
+  /// 解析并校验一批下载：快照一致、ID 不重不漏、SHA-256 与清单一致。
+  static List<Map<String, String>> _verifyBatch(
+    Uint8List bytes,
+    String snapshot,
+    List<String> ids,
+    Map<String, String> revisions,
+  ) {
+    final response = _object(jsonDecode(utf8.decode(bytes)));
+    if (response['snapshot'] != snapshot ||
+        response['rows'] is! List ||
+        (response['rows'] as List).length != ids.length) {
+      throw const FormatException('下载的数据不属于当前快照');
+    }
+    final pending = ids.toSet();
+    final out = <Map<String, String>>[];
+    for (final raw in response['rows'] as List) {
+      final row = _object(raw);
+      final id = row['matchId'];
+      final payload = row['payload'];
+      if (id is! String ||
+          !pending.remove(id) ||
+          payload is! String ||
+          row['revision'] != revisions[id] ||
+          sha256.convert(utf8.encode(payload)).toString() != revisions[id]) {
+        throw const FormatException('比赛数据校验失败，原缓存已保留');
+      }
+      final decoded = _object(jsonDecode(payload));
+      if (decoded['matchId'] != id) {
+        throw const FormatException('比赛编号与下载清单不一致');
+      }
+      out.add({
+        'id': id,
+        'revision': revisions[id]!,
+        'payload': payload,
+        'view': jsonEncode(_compactView(decoded)),
+      });
+    }
+    if (pending.isNotEmpty) throw const FormatException('部分比赛尚未下载完成');
+    return out;
+  }
+
   static Future<Map<String, dynamic>> _post(
     http.Client client,
     String server,
@@ -701,8 +881,34 @@ class OfflineRepository extends ObservationRepository {
     Duration timeout,
     int maxBytes, {
     String? knownSnapshot,
+  }) async => _object(
+    jsonDecode(
+      utf8.decode(
+        await _postBytes(
+          client,
+          server,
+          path,
+          body,
+          cancel,
+          timeout,
+          maxBytes,
+          knownSnapshot: knownSnapshot,
+        ),
+      ),
+    ),
+  );
+
+  static Future<Uint8List> _postBytes(
+    http.Client client,
+    String server,
+    String path,
+    Map<String, dynamic> body,
+    _SyncCancellation cancel,
+    Duration timeout,
+    int maxBytes, {
+    String? knownSnapshot,
   }) async {
-    Future<Map<String, dynamic>> request() async {
+    Future<Uint8List> request() async {
       final message = http.Request('POST', Uri.parse('$server$path'))
         ..headers['Content-Type'] = 'application/json'
         ..body = jsonEncode(body);
@@ -723,7 +929,7 @@ class OfflineRepository extends ObservationRepository {
       if (response.statusCode != 200) {
         throw FormatException('后台返回 ${response.statusCode}，请确认地址是支持离线同步的新后台');
       }
-      return _object(jsonDecode(utf8.decode(bytes.takeBytes())));
+      return bytes.takeBytes();
     }
 
     return cancel.waitFor(request().timeout(timeout));

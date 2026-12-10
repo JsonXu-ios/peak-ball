@@ -63,6 +63,72 @@ Json fixture({bool confirmed = true, int home = 1, int away = 2}) => {
     'latest': '半球',
     'latestOdds': [0.9, 0.95],
   },
+  'goalIndicators': {
+    'tendency': '小球',
+    'historyAverage': 3.13,
+    'recentAverage': 2.4,
+    'combinedAverage': 2.62,
+    'teamTotals': [7, 3, 5, 2, 6, 8],
+    'teamAverages': [1.4, 1.0, 1.2, 1.6, 2, -1],
+    'pressure': [34.7, 65.3],
+    'bands': {
+      'under': {'home': 1, 'guest': 0},
+      'main': {'home': 1.33, 'guest': 1.05},
+      'over': {'home': 2, 'guest': 2},
+    },
+    'zeroGoalAdvice': '',
+    'balanceSignal': 'under',
+    'balanceRows': [
+      {'label': '2.5均衡值', 'value': '测算2.54，中轴2.5', 'tone': 'normal'},
+      {'label': '回归小球警示', 'value': '整体高于2.5，优先防回落到小球。', 'tone': 'red'},
+    ],
+    'bookmaker': {
+      'goal': {'label': '2球以内', 'total': 2, 'tone': 'red'},
+      'score': '1:0',
+      'secondaryScore': '1:1',
+    },
+    'platform': {
+      'goal': {'label': '3球左右', 'total': 3, 'tone': 'green'},
+      'score': '2:1',
+      'secondaryScore': '1:1',
+    },
+    'evil': {
+      'line': 2.5,
+      'prediction': {
+        'underGoal': '小2.5',
+        'overGoal': '追大2.5',
+        'underTotalText': '2球',
+        'overTotalText': '4球',
+        'underScore': '1:1',
+        'overScore': '2:2',
+        'firstPick': '小球组：小2.5 / 2球 / 1:1',
+        'mainPick': '追大组：追大2.5 / 4球 / 2:2',
+        'reversePick': '小球组：小2.5 / 2球 / 1:1',
+        'mainReason': '原始盘2.75，结算按2.5；一推先小，二推大球。',
+      },
+      'scores': {
+        'over': 64,
+        'under': 63,
+        'steps': [
+          {
+            'label': '基础分',
+            'detail': '大小球从50:50开始',
+            'overScore': 50,
+            'underScore': 50,
+          },
+          {
+            'label': '回归修正',
+            'detail': '小球信号进入主推评分',
+            'overScore': 50,
+            'underScore': 62,
+          },
+        ],
+      },
+      'inputs': [
+        {'label': '大小球盘口', 'value': '2.75 → 2.5', 'detail': ''},
+      ],
+    },
+  },
   'frontendAnalysis': {
     'averageEuroOdds': [2.05, 3.4, 3.25],
     'winProbability': 46.2,
@@ -70,6 +136,7 @@ Json fixture({bool confirmed = true, int home = 1, int away = 2}) => {
     'loseProbability': 25.7,
     'yapantouzhu': [62.5, 37.5],
     'qiushutouzhu': [34.7, 65.3, 1.5, 2.6],
+    'qiushupankou2': 2.5,
     'roiSimulation': {
       'totalStake': 50000000,
       'markets': [
@@ -390,8 +457,17 @@ void main() {
   for (final width in [320.0, 390.0]) {
     testWidgets('offline page, card and details fit $width', (tester) async {
       final boundary = GlobalKey();
-      final repo = FakeRepository([fixture()]);
+      final repo = FakeRepository([
+        fixture()
+          ..['singleSpf'] = true
+          ..['trend'] = {
+            'outcomes': [0],
+            'note': '两条路线相同',
+          },
+      ]);
       await mount(tester, repo, width, boundary);
+      expect(find.textContaining('投票 主胜'), findsOneWidget);
+      expect(find.text('胜平负单关'), findsOneWidget);
       expect(tester.takeException(), isNull);
       expect(find.text('小元宝'), findsOneWidget);
       expect(find.text('本地已缓存 1 场'), findsOneWidget);
@@ -470,6 +546,15 @@ void main() {
       }
       expect(inTree(settlement, '亚盘热度'), findsNWidgets(2));
       expect(inTree(settlement, '大小球投注盈亏（三球半/四球）'), findsOneWidget);
+      // 2.25 / 1.63 → 1 / (1/2.25 + 1/1.63) = 94.5%
+      expect(
+        find.descendant(
+          of: settlement,
+          matching: find.byKey(const ValueKey('margin-大小球盈亏')),
+        ),
+        findsOneWidget,
+      );
+      expect(inTree(settlement, '大小球 返还率 94.5% · 抽水 5.5%'), findsOneWidget);
       expect(inTree(settlement, '投注热度 34.7%'), findsOneWidget);
       expect(inTree(settlement, '投注热度 65.3%'), findsOneWidget);
       for (final value in [
@@ -549,6 +634,76 @@ void main() {
       );
       await tester.pumpAndSettle();
       await capture(tester, boundary, 'profit-outcomes-${width.toInt()}');
+      expect(tester.takeException(), isNull);
+
+      final trendTab = find.descendant(
+        of: find.byType(SegmentedButton<int>),
+        matching: find.text('结论'),
+      );
+      await tester.ensureVisible(trendTab);
+      await tester.pumpAndSettle();
+      await tester.tap(trendTab);
+      await tester.pumpAndSettle();
+      final trendFinal = find.byKey(const ValueKey('trend-final'));
+      await tester.scrollUntilVisible(
+        trendFinal,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(trendFinal, findsOneWidget);
+      expect(find.text('最终投票'), findsOneWidget);
+      for (final route in ['战绩 → ', '指数 → ', '盈亏 → ']) {
+        expect(find.textContaining(route), findsOneWidget);
+      }
+      await capture(tester, boundary, 'trend-${width.toInt()}');
+      expect(tester.takeException(), isNull);
+
+      final temperTab = find.descendant(
+        of: find.byType(SegmentedButton<int>),
+        matching: find.text('性情'),
+      );
+      await tester.ensureVisible(temperTab);
+      await tester.pumpAndSettle();
+      await tester.tap(temperTab);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('temperament-total')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('temperament-situation')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('逆反率'), findsOneWidget);
+      expect(find.textContaining('一致性'), findsOneWidget);
+      expect(find.byKey(const ValueKey('trend-final')), findsNothing);
+      await capture(tester, boundary, 'temperament-${width.toInt()}');
+      expect(tester.takeException(), isNull);
+
+      final goalsTab = find.descendant(
+        of: find.byType(SegmentedButton<int>),
+        matching: find.text('球数'),
+      );
+      await tester.ensureVisible(goalsTab);
+      await tester.pumpAndSettle();
+      await tester.tap(goalsTab);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('goals-market')), findsOneWidget);
+      expect(find.byKey(const ValueKey('goals-focus')), findsOneWidget);
+      // 夹具：倾向小、综合均值 2.62 高于盘 2.5 为大、压力小、均衡小、庄家 2 小、平台 3 大、模型大；邪修夹具没给方向。
+      expect(find.textContaining('偏大 3 项'), findsOneWidget);
+      expect(find.textContaining('偏小 4 项'), findsOneWidget);
+      expect(find.text('邪修主推 —'), findsOneWidget);
+      expect(find.byKey(const ValueKey('temperament-total')), findsNothing);
+      for (final label in ['历史平均球数', '综合均值', '投注大球比例', '预测本场进球数']) {
+        expect(find.text(label), findsOneWidget);
+      }
+      expect(find.text('3.13'), findsOneWidget);
+      expect(find.text('34.7%'), findsOneWidget);
+      expect(find.text('回归小球警示'), findsOneWidget);
+      expect(find.text('追大组：追大2.5 / 4球 / 2:2'), findsOneWidget);
+      await capture(tester, boundary, 'goals-${width.toInt()}');
+      final evil = find.byKey(const ValueKey('goals-evil'));
+      await Scrollable.ensureVisible(tester.element(evil), alignment: .1);
+      await tester.pumpAndSettle();
+      await capture(tester, boundary, 'goals-evil-${width.toInt()}');
       expect(tester.takeException(), isNull);
     });
   }

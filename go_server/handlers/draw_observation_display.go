@@ -148,6 +148,7 @@ type drawObservationCompanyQuotes struct {
 
 type drawObservationFrontendEnrichment struct {
 	analysis      *drawObservationFrontendAnalysis
+	goals         *drawObservationGoalIndicators
 	companies     []drawObservationCompanyQuotes
 	euro          drawObservationEuroOdds
 	modelInput    *drawFeatureStudyRow
@@ -197,7 +198,7 @@ func buildDrawObservationFrontend(match models.Money, history models.HistoryMone
 	analysis.ComparisonStages = drawObservationComparisonStages(odds, predictions)
 	analysis.Basis = drawObservationBasis(odds, pankou)
 	analysis.WeightedFeatureInputs = drawObservationWeightedInputs(odds, pankou, analysis.RoiSimulation)
-	return drawObservationFrontendEnrichment{analysis: analysis, companies: drawObservationCompanies(odds, pankou), euro: drawObservationEuro(odds), studyResponse: &response, totalsInputs: drawObservationBuildTotalsInputs(match.MatchId, odds)}
+	return drawObservationFrontendEnrichment{analysis: analysis, goals: drawObservationGoalValues(&response), companies: drawObservationCompanies(odds, pankou), euro: drawObservationEuro(odds), studyResponse: &response, totalsInputs: drawObservationBuildTotalsInputs(match.MatchId, odds)}
 }
 
 // Frontend enrichment happens after count filters and pagination. All inputs

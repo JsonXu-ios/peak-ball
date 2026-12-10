@@ -43,7 +43,13 @@ type mobileSyncManifest struct {
 	ScheduleTimezone string            `json:"scheduleTimezone"`
 	Total            int               `json:"total"`
 	Entries          []mobileSyncEntry `json:"entries"`
+	// MaxBatch tells newer apps how many matches one batch request may ask for.
+	// Not part of the snapshot digest; older apps ignore it and keep using 20.
+	MaxBatch int `json:"maxBatch,omitempty"`
 }
+
+// mobileSyncMaxBatch bounds one /mobile/sync/batch request (~45 KB raw per match).
+const mobileSyncMaxBatch = 100
 type mobileSyncRecord struct {
 	MatchID  string `json:"matchId"`
 	Revision string `json:"revision"`
@@ -304,8 +310,8 @@ func (s *mobileSyncStore) prune(current string) {
 }
 
 func (s *mobileSyncStore) batch(snapshot string, ids []string) ([]mobileSyncRecord, error) {
-	if !mobileSyncValidHash(snapshot) || len(ids) == 0 || len(ids) > 20 {
-		return nil, fmt.Errorf("每批应有 1–20 场比赛及有效快照")
+	if !mobileSyncValidHash(snapshot) || len(ids) == 0 || len(ids) > mobileSyncMaxBatch {
+		return nil, fmt.Errorf("每批应有 1–%d 场比赛及有效快照", mobileSyncMaxBatch)
 	}
 	s.mu.Lock()
 	known := s.indexes[snapshot]
@@ -359,6 +365,7 @@ func GetMobileSyncManifest(c *gin.Context) {
 		mobileSyncJSON(c, gin.H{"schema": manifest.Schema, "snapshot": manifest.Snapshot, "modelVersion": manifest.ModelVersion, "total": manifest.Total, "unchanged": true})
 		return
 	}
+	manifest.MaxBatch = mobileSyncMaxBatch
 	mobileSyncJSON(c, manifest)
 }
 func GetMobileSyncBatch(c *gin.Context) {
@@ -367,7 +374,7 @@ func GetMobileSyncBatch(c *gin.Context) {
 		Snapshot string   `json:"snapshot"`
 		IDs      []string `json:"ids"`
 	}
-	if err := c.ShouldBindJSON(&request); err != nil || !mobileSyncValidHash(request.Snapshot) || len(request.IDs) == 0 || len(request.IDs) > 20 {
+	if err := c.ShouldBindJSON(&request); err != nil || !mobileSyncValidHash(request.Snapshot) || len(request.IDs) == 0 || len(request.IDs) > mobileSyncMaxBatch {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "快照及比赛 ID 参数无效"})
 		return
 	}

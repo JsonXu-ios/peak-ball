@@ -1,7 +1,14 @@
 import 'package:flutter/material.dart';
+import '../data/pick_records.dart';
 import '../models/observation_view.dart';
+import '../models/profit_book.dart';
+import '../models/temperament.dart';
+import '../models/trend_vote.dart';
+
+export '../models/profit_book.dart';
 
 part 'profit_tree.dart';
+part 'goals_tab.dart';
 
 const _ink = Color(0xFF142B4B);
 const _muted = Color(0xFF697B92);
@@ -26,9 +33,17 @@ class _ObservationDetailsState extends State<ObservationDetails> {
             ButtonSegment(value: 0, label: Text('战绩')),
             ButtonSegment(value: 1, label: Text('指数')),
             ButtonSegment(value: 2, label: Text('盈亏')),
+            ButtonSegment(value: 3, label: Text('结论')),
+            ButtonSegment(value: 4, label: Text('性情')),
+            ButtonSegment(value: 5, label: Text('球数')),
           ],
           selected: {_tab},
           showSelectedIcon: false,
+          // 六个页签在窄屏上要挤在一行里，收紧左右留白。
+          style: SegmentedButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            visualDensity: VisualDensity.compact,
+          ),
           onSelectionChanged: (s) => setState(() => _tab = s.first),
         ),
         const SizedBox(height: 14),
@@ -36,8 +51,14 @@ class _ObservationDetailsState extends State<ObservationDetails> {
           ..._history()
         else if (_tab == 1)
           ..._quotes()
+        else if (_tab == 2)
+          ..._profits()
+        else if (_tab == 3)
+          ..._trends()
+        else if (_tab == 4)
+          ..._temperament()
         else
-          ..._profits(),
+          ..._goals(),
       ],
     ),
   );
@@ -443,6 +464,273 @@ class _ObservationDetailsState extends State<ObservationDetails> {
     ];
   }
 
+  /// 性情：逆反率和一致性（算法见 models/temperament.dart）。只描述用户自己的选择。
+  List<Widget> _temperament() {
+    final all = Temperament(pickRecords);
+    final situation = mySituation(widget.row);
+    final same = all.inSituation(situation);
+    final usual = Temperament.usual(same);
+    final alternative = myRead(widget.row).alternative;
+    final mine = pickRecords
+        .where((r) => r.matchId == text(widget.row['matchId'], ''))
+        .firstOrNull;
+    String ratio(int a, int b) =>
+        b == 0 ? '—' : '$a/$b（${(a / b * 100).round()}%）';
+    String outcome(int action) => alternative == null
+        ? pickActions[action]
+        : '${pickActions[action]}（${outcomeLabels[action == 0
+              ? alternative
+              : action == 1
+              ? 1
+              : 2 - alternative]}）';
+    Widget line(String label, String value, {bool strong = false}) => Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              style: const TextStyle(fontSize: 14, color: _ink, height: 1.4),
+            ),
+          ),
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w700,
+              color: strong ? const Color(0xFFB63646) : _ink,
+            ),
+          ),
+        ],
+      ),
+    );
+    final consistency = all.consistency;
+    return [
+      KeyedSubtree(
+        key: const ValueKey('temperament-total'),
+        child: _block('你的全部记录（${all.total} 场）', [
+          line('逆反率：离开次选', ratio(all.left, all.total)),
+          line('一致性：同样局面同样做法', ratio(consistency.same, consistency.total)),
+          line('你选中', ratio(all.hits, all.settled)),
+          line('这些场次一直选次选会中', ratio(all.alternativeHits, all.settled)),
+        ]),
+      ),
+      KeyedSubtree(
+        key: const ValueKey('temperament-situation'),
+        child: _block('这场的局面', [
+          if (situation == null)
+            _note('这场没有次选（未入选平或缺均赔），不归入任何局面。')
+          else ...[
+            line(situation, '以前 ${same.length} 场'),
+            if (same.isEmpty)
+              _note('这种局面你还没有记录。')
+            else ...[
+              for (final (action, tally) in Temperament.tallies(same).indexed)
+                if (tally.count > 0)
+                  line(
+                    '${outcome(action)}  ${tally.count} 场',
+                    tally.settled == 0
+                        ? '还没赛果'
+                        : '中 ${tally.hits}/${tally.settled}',
+                  ),
+              line(
+                '按以往，这场你多半会',
+                usual == null ? '做法并列，说不准' : outcome(usual),
+                strong: usual != null,
+              ),
+            ],
+          ],
+          if (mine != null)
+            line(
+              '这场你实际选了 ${outcomeLabels[mine.pick]}',
+              !mine.settled ? '还没赛果' : (mine.hit ? '中' : '未中'),
+            ),
+        ]),
+      ),
+      _note(
+        '这两个数说的是你自己，不是比赛。记录只有 ${all.total} 场，'
+        '是你讲给我之后打包进来的，装新包才会更新。',
+      ),
+    ];
+  }
+
+  /// 按用户口述的选法预测「你大概会选」（规则见 models/trend_vote.dart 的 myRead）。
+  Widget _myRead() {
+    final read = myRead(widget.row);
+    return KeyedSubtree(
+      key: const ValueKey('my-read'),
+      child: _block(
+        '你大概会选 → ${read.pick == null ? '不买' : outcomeLabels[read.pick!]}',
+        [
+          for (final (index, doubt) in read.doubts.indexed)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: 92,
+                    child: Text(
+                      doubt.name,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: _ink,
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: Text(
+                      doubt.detail,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        color: _muted,
+                        height: 1.4,
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(left: 8),
+                    child: Text(
+                      '${switch (doubt.lean) {
+                        null => '—',
+                        -1 => '反对',
+                        1 => '支持',
+                        _ => '看不清',
+                      }}${index == read.at ? ' ◀定' : ''}',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        color: index == read.at
+                            ? const Color(0xFFB63646)
+                            : _muted,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          Text(
+            read.alternative == null
+                ? read.note
+                : '次选 ${outcomeLabels[read.alternative!]}；${read.note}',
+            style: const TextStyle(fontSize: 13, color: _ink, height: 1.4),
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            '这是按你讲的选法推出来的，预测的是你的选择，不是赛果。',
+            style: TextStyle(fontSize: 12, color: _muted, height: 1.4),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 战绩 / 指数 / 盈亏 三条路线投票（规则见 models/trend_vote.dart）。
+  List<Widget> _trends() {
+    final decision = decideTrends(widget.row);
+    final final_ = decision.outcomes;
+    return [
+      Container(
+        key: const ValueKey('trend-final'),
+        margin: const EdgeInsets.only(bottom: 14),
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: final_.isEmpty
+              ? const Color(0xFFF1F4F8)
+              : const Color(0xFFFFF4E5),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('最终投票', style: TextStyle(color: _muted, fontSize: 13)),
+            const SizedBox(height: 4),
+            Text(
+              final_.isEmpty ? decision.note : decision.label,
+              style: TextStyle(
+                fontSize: 24,
+                fontWeight: FontWeight.w800,
+                color: final_.isEmpty ? _muted : const Color(0xFFB63646),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              [
+                    for (final r in decision.routes)
+                      '${r.name} ${r.result == null ? '—' : outcomeLabels[r.result!]}',
+                  ].join('  ·  ') +
+                  (final_.isEmpty ? '' : '  （${decision.note}）'),
+              style: const TextStyle(color: _ink, fontSize: 14),
+            ),
+          ],
+        ),
+      ),
+      _myRead(),
+      for (final route in decision.routes)
+        _block(
+          '${route.name} → ${route.result == null ? '无结论' : outcomeLabels[route.result!]}',
+          [
+            for (final vote in route.votes)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                      width: 92,
+                      child: Text(
+                        vote.source,
+                        style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: _ink,
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: Text(
+                        vote.detail,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: _muted,
+                          height: 1.4,
+                        ),
+                      ),
+                    ),
+                    if (vote.outcome != null)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 8),
+                        child: Text(
+                          outcomeLabels[vote.outcome!],
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF1D5FA5),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            Text(
+              route.note,
+              style: const TextStyle(
+                fontSize: 13,
+                color: _ink,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      _note(
+        '规则：战绩近$recentCount场+交锋近$headToHeadCount场（胜3平1负0）；指数与盈亏按票数，'
+        '两方同票取第三方，否则剔除；最终三条路线一致出一个，两个不同出两个，三个都不同放弃。',
+      ),
+    ];
+  }
+
   /// 各市场统一按 [profitStake] 本金测算庄家盈亏。
   List<Widget> _profits() {
     final analysis = object(widget.row['frontendAnalysis']);
@@ -475,23 +763,12 @@ class _ObservationDetailsState extends State<ObservationDetails> {
       for (final value in odds) (label: label, value: value),
     ];
 
-    List<double?> companyOdds(String key) {
-      final latest = _latestCompanyOdds(key);
-      final stored = _odds(
-        market((m) => m['key'] == key && m['simulated'] != true),
-      );
-      return [for (var i = 0; i < 3; i++) latest[i] ?? stored[i]];
-    }
-
-    final william = companyOdds('william'), bet365 = companyOdds('bet365');
     final euroQuotes = <_PriceQuote>[
-      for (var i = 0; i < 3; i++)
-        if (william[i] != null)
-          (label: '威廉赔率', value: william[i])
-        else if (bet365[i] != null)
-          (label: 'Bet365赔率', value: bet365[i])
-        else
-          (label: '欧赔', value: null),
+      for (final quote in euroSettlementQuotes(widget.row))
+        (
+          label: quote.value == null ? '欧赔' : '${quote.company}赔率',
+          value: quote.value,
+        ),
     ];
     final cardValues = sportteryCardValues(widget.row);
     final officialPrices = cardValues.odds;
@@ -580,106 +857,11 @@ class _ObservationDetailsState extends State<ObservationDetails> {
     return [_ProfitTree(groups: groups)];
   }
 
-  ProfitBook _waterBook(dynamic rawHeat, Json line, {bool perOutcome = false}) {
-    final heat = array(rawHeat);
-    final water = array(line['latestOdds']);
-    double? priceAt(int i) {
-      final value = i < water.length ? number(water[i]) : null;
-      return value != null && value > 0 ? 1 + value : null;
-    }
-
-    return ProfitBook(
-      [for (var i = 0; i < 2; i++) i < heat.length ? number(heat[i]) : null],
-      [priceAt(0), priceAt(1)],
-      perOutcome: perOutcome,
-    );
-  }
-
-  List<double?> _latestCompanyOdds(String key) {
-    final quote = array(
-      widget.row['companyQuotes'],
-    ).map(object).where((q) => q['key'] == key).firstOrNull;
-    final latest = array(object(quote?['euroOdds'])['latest']);
-    return [
-      for (var i = 0; i < 3; i++)
-        i < latest.length && (number(latest[i]) ?? 0) > 1
-            ? number(latest[i])
-            : null,
-    ];
-  }
-
-  List<double?> _odds(Json? market) {
-    final outcomes = array(market?['bookmakerByOutcome']).map(object);
-    return [
-      for (final direction in ['home', 'draw', 'away'])
-        () {
-          final o = outcomes
-              .where((o) => o['outcome'] == direction)
-              .firstOrNull;
-          final n = number(o?['odds']);
-          return market?['oddsAvailable'] == true && n != null && n > 1
-              ? n
-              : null;
-        }(),
-    ];
-  }
-
-  ProfitBook _book(Json? market, {bool perOutcome = false}) {
-    final outcomes = array(market?['bookmakerByOutcome']).map(object);
-    return ProfitBook(
-      [
-        for (final direction in ['home', 'draw', 'away'])
-          number(
-            outcomes
-                .where((o) => o['outcome'] == direction)
-                .firstOrNull?['retailShare'],
-          ),
-      ],
-      _odds(market),
-      perOutcome: perOutcome,
-    );
-  }
-}
-
-/// 测算本金：5000 万。
-const double profitStake = 50000000;
-
-/// 按 [profitStake] 计算各方向庄家盈亏。支持率和赔率原样使用（竞彩来自 vipc），
-/// 不归一、不改写；与后端 bookmakerProfit 同一公式。
-class ProfitBook {
-  ProfitBook(List<double?> rawShares, this.odds, {bool perOutcome = false})
-    : _perOutcome = perOutcome,
-      shares =
-          rawShares.length == odds.length &&
-              rawShares.any((s) => s != null && s > 0) &&
-              (perOutcome || rawShares.every(_validShare))
-          ? [for (final s in rawShares) _validShare(s) ? s : null]
-          : List.filled(odds.length, null);
-
-  static bool _validShare(double? share) =>
-      share != null && share >= 0 && share <= 100;
-  final bool _perOutcome;
-  final List<double?> shares;
-  final List<double?> odds;
-
-  bool get available =>
-      odds.isNotEmpty &&
-      shares.every((s) => s != null) &&
-      odds.every((o) => o != null && o > 1);
-
-  List<double?> get profits => List.generate(odds.length, (i) {
-    final share = shares[i], price = odds[i];
-    if (share == null ||
-        price == null ||
-        price <= 1 ||
-        (!_perOutcome && !available)) {
-      return null;
-    }
-    final profit = profitStake - profitStake * share / 100 * price;
-    // Round individually settled payouts to cents before formatting the amount.
-    return _perOutcome ? (profit * 100).roundToDouble() / 100 : profit;
-  });
-
-  List<double?> get rates =>
-      profits.map((p) => p == null ? null : p / profitStake * 100).toList();
+  ProfitBook _waterBook(
+    dynamic rawHeat,
+    Json line, {
+    bool perOutcome = false,
+  }) => waterBook(rawHeat, line, perOutcome: perOutcome);
+  ProfitBook _book(Json? market, {bool perOutcome = false}) =>
+      marketBook(market, perOutcome: perOutcome);
 }
