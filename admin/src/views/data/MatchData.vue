@@ -141,6 +141,16 @@ function getStatusColor(status: string) {
   return 'info'
 }
 
+function matchScore({ scores, status, home_score, guest_score }: Match) {
+  if (scores && scores !== '-') return scores
+  // 没有 scores 列时，只在进行中或完场时显示分列比分，避免把赛前默认值当成 0-0。
+  const finished = Number(status) === -1 || ['已结束', 'finished', '完场'].includes(status)
+  const live = Number(status) > 0 || ['进行中', 'playing', '上半场', '中场', '下半场', '加时', '点球'].includes(status)
+  if (!finished && !live) return '-'
+  if (![home_score, guest_score].every(score => Number.isInteger(score) && score >= 0)) return '-'
+  return `${home_score}-${guest_score}`
+}
+
 function logoUrl(path: string) {
   if (!path) return ''
   try {
@@ -400,7 +410,7 @@ function scoreValue(value: unknown) {
         </template>
 
         <template #item.scores="{ item }">
-          <strong>{{ item.scores || '-' }}</strong>
+          <strong>{{ matchScore(item) }}</strong>
         </template>
 
         <template #item.guest="{ item }">
